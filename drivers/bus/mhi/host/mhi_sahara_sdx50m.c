@@ -3116,13 +3116,21 @@ static int mhi_sahara_probe(struct mhi_device *mhi_dev,
 			    const struct mhi_device_id *id)
 {
 	struct mhi_sahara_dev *sahara;
-	const char *pipe_name;
 	int ret;
+	bool is_efs;
+	bool is_bl;
 
-	if (sahara_rescue_mode) {
+	if (!strcmp(mhi_dev->name, "EFS") && !efs_takeover) {
+		dev_info(&mhi_dev->dev,
+			 "[crux A157] EFS channel -> userspace responder (mhi_userchan /dev/mhi_pipe_10), refusing bind\n");
+		return -ENODEV;
+	}
+	is_efs = !strcmp(mhi_dev->name, "EFS");
+	is_bl = !strcmp(mhi_dev->name, "BL");
+	if (sahara_rescue_mode && !is_bl && !is_efs) {
 		dev_warn(&mhi_dev->dev,
 			 "[crux RESCUE] rescue mode active, refusing SAHARA/EFS bind (use /dev/mhi_pipe_2)\n");
-		return -ENXIO;
+		return -ENODEV;
 	}
 
 	sahara = kzalloc_obj(*sahara, GFP_KERNEL);
@@ -3153,18 +3161,16 @@ static int mhi_sahara_probe(struct mhi_device *mhi_dev,
 		goto err_free;
 	}
 
-	pipe_name = mhi_sdx55m_pipe_name(mhi_dev);
 	sahara->is_sahara = !strcmp(mhi_dev->name, "SAHARA");
+	sahara->ctx.is_efs = is_efs;
+	sahara->ctx.is_bl = is_bl;
 	sahara->miscdev.minor = MISC_DYNAMIC_MINOR;
-	sahara->miscdev.name = pipe_name;
+	sahara->miscdev.name = mhi_sdx55m_pipe_name(mhi_dev);
 	sahara->miscdev.fops = &mhi_sahara_fops;
 	sahara->miscdev.parent = &mhi_dev->dev;
 	sahara->miscdev.mode = 0600;
 
 	dev_set_drvdata(&mhi_dev->dev, sahara);
-	ret = misc_register(&sahara->miscdev);
-	if (ret)
-		goto err_drvdata;
 
 	if (sahara->is_sahara) {
 		mutex_lock(&mhi_sahara_dump_lock);
@@ -3172,8 +3178,8 @@ static int mhi_sahara_probe(struct mhi_device *mhi_dev,
 		mutex_unlock(&mhi_sahara_dump_lock);
 	}
 
-	dev_info(&mhi_dev->dev, "registered Android-like %s pipe /dev/%s\n",
-		 mhi_dev->name, pipe_name);
+	dev_info(&mhi_dev->dev, "kernel %s channel ready (no user pipe)\n",
+		 mhi_dev->name);
 
 	ret = mhi_sahara_kernel_start(sahara);
 	if (ret) {
@@ -3188,8 +3194,6 @@ static int mhi_sahara_probe(struct mhi_device *mhi_dev,
 	}
 	return ret;
 
-err_drvdata:
-	dev_set_drvdata(&mhi_dev->dev, NULL);
 err_free:
 	kfree(sahara);
 	return ret;
@@ -3213,7 +3217,6 @@ static void mhi_sahara_remove(struct mhi_device *mhi_dev)
 
 	mhi_sahara_kernel_stop(sahara);
 
-	misc_deregister(&sahara->miscdev);
 	cancel_delayed_work_sync(&sahara->sahara_restart);
 	cancel_delayed_work_sync(&sahara->event_poll);
 	cancel_work_sync(&sahara->rx_refill);
@@ -3238,6 +3241,8 @@ static void mhi_sahara_remove(struct mhi_device *mhi_dev)
 
 static const struct mhi_device_id mhi_sahara_match_table[] = {
 	{ .chan = "SAHARA" },
+	{ .chan = "BL" },
+	{ .chan = "EFS" },
 	{}
 };
 MODULE_DEVICE_TABLE(mhi, mhi_sahara_match_table);
