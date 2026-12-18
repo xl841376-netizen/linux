@@ -326,6 +326,26 @@ struct sahara_packet {
 	};
 };
 
+enum sahara_dl_state {
+	SAHARA_DL_LOADING,
+	SAHARA_DL_SWITCHING,
+	SAHARA_DL_DONE,
+};
+
+static const char *sahara_dl_state_name(enum sahara_dl_state state)
+{
+	switch (state) {
+	case SAHARA_DL_LOADING:
+		return "loading";
+	case SAHARA_DL_SWITCHING:
+		return "switching";
+	case SAHARA_DL_DONE:
+		return "done";
+	default:
+		return "unknown";
+	}
+}
+
 struct sahara_context {
 	struct sahara_packet *tx[9];
 	struct sahara_packet *rx;
@@ -388,6 +408,7 @@ struct sahara_context {
 	int poll_count;
 	u32 amss_wait_count;
 	bool fw_session_done;
+	enum sahara_dl_state dl_state;
 	unsigned long last_rx_jiffies;
 	int nudge_count;
 	bool rescue_started;
@@ -2572,8 +2593,10 @@ static void sahara_processing(struct work_struct *work)
 				"Malformed end_of_image - length %d\n", pkt_len);
 		}
 	} else if (cmd == SAHARA_DONE_RESP_CMD) {
+		context->dl_state = SAHARA_DL_SWITCHING;
 		dev_info(&mhi_dev->dev,
-			 "SAHARA firmware download complete\n");
+			 "SAHARA firmware download complete (state=%s)\n",
+			 sahara_dl_state_name(context->dl_state));
 		context->fw_session_done = true;
 		atomic_inc(&crux_sahara_fw_done_cnt);
 	} else if (cmd == SAHARA_CMD_READY_CMD) {
@@ -2704,8 +2727,24 @@ static void sahara_kernel_dl_xfer_cb(struct mhi_sahara_dev *sahara,
 		return;
 
 	if (result->transaction_status) {
-		dev_err(&mhi_dev->dev, "DL xfer error: %d\n",
-			result->transaction_status);
+		/*
+		 * Once the firmware session has completed, the modem is switching
+		 * to mission and the SAHARA channels are being torn down.  Any
+		 * completion status seen here belongs to that transition; it is not
+		 * a download failure.  Only errors before dl_state reaches switching
+		 * are real.
+		 */
+		if (context->dl_state == SAHARA_DL_SWITCHING) {
+			dev_info(&mhi_dev->dev,
+				 "DL xfer state=%s status=%d\n",
+				 sahara_dl_state_name(context->dl_state),
+				 result->transaction_status);
+			return;
+		}
+		dev_err(&mhi_dev->dev,
+			"DL xfer error: %d (state=%s)\n",
+			result->transaction_status,
+			sahara_dl_state_name(context->dl_state));
 		return;
 	}
 
@@ -2840,7 +2879,9 @@ static void sahara_kernel_dl_xfer_cb(struct mhi_sahara_dev *sahara,
 		}
 	} else if (!context->is_dump_mode && result->buf_addr &&
 		   result->bytes_xferd >= 8) {
-		dev_info(&mhi_dev->dev, "DL xfer cb: bytes=%zu cmd=0x%x\n",
+		dev_info(&mhi_dev->dev,
+			 "DL xfer cb: state=%s bytes=%zu cmd=0x%x\n",
+			 sahara_dl_state_name(context->dl_state),
 			 result->bytes_xferd,
 			 le32_to_cpu(*(__le32 *)result->buf_addr));
 	}
@@ -2912,6 +2953,7 @@ static int mhi_sahara_kernel_start(struct mhi_sahara_dev *sahara)
 	context->table_size = ARRAY_SIZE(sdx50m_image_table);
 	context->active_image_id = 0xffffffff;
 	context->last_ee = MHI_EE_MAX;
+	context->dl_state = SAHARA_DL_LOADING;
 	context->rx_size = (sahara_rx_kb < 4 || sahara_rx_kb > 64) ?
 			   0xfff0 : sahara_rx_kb << 10;
 
@@ -2957,7 +2999,8 @@ static int mhi_sahara_kernel_start(struct mhi_sahara_dev *sahara)
 			   msecs_to_jiffies(50));
 
 	dev_info(&mhi_dev->dev,
-		 "SAHARA kernel firmware loader started (rx=%u, image_table=%zu)\n",
+		 "SAHARA kernel firmware loader started (state=%s, rx=%u, image_table=%zu)\n",
+		 sahara_dl_state_name(context->dl_state),
 		 context->rx_size, ARRAY_SIZE(sdx50m_image_table));
 	return 0;
 

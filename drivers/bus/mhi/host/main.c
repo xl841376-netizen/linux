@@ -2159,11 +2159,26 @@ static void mhi_unprepare_channel(struct mhi_controller *mhi_cntrl,
 	/* no more processing events for this channel */
 	/* [crux 2026-10-16] offload channels are client managed: skip */
 	if (!mhi_chan->offload_ch) {
-		ret = mhi_update_channel_state(mhi_cntrl, mhi_chan,
-					       MHI_CH_STATE_TYPE_RESET);
-		if (ret)
-			dev_err(dev, "%d: Failed to reset channel, still resetting\n",
-				mhi_chan->chan);
+		/*
+		 * mhi_update_channel_state(RESET) only accepts STOP, ENABLED and
+		 * SUSPENDED.  Channel handoff can call unprepare after the channel
+		 * has already been disabled; issuing RESET then only returns
+		 * -EINVAL and produces a false reset failure.
+		 */
+		if (mhi_chan->ch_state == MHI_CH_STATE_STOP ||
+		    mhi_chan->ch_state == MHI_CH_STATE_ENABLED ||
+		    mhi_chan->ch_state == MHI_CH_STATE_SUSPENDED) {
+			ret = mhi_update_channel_state(mhi_cntrl, mhi_chan,
+						       MHI_CH_STATE_TYPE_RESET);
+			if (ret)
+				dev_err(dev,
+					"%d: Failed to reset channel, still resetting\n",
+					mhi_chan->chan);
+		} else {
+			dev_info(dev,
+				 "%d: channel state %d, skip reset during unprepare\n",
+				 mhi_chan->chan, mhi_chan->ch_state);
+		}
 	}
 
 exit_unprepare_channel:
