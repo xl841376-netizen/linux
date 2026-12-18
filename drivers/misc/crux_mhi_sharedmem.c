@@ -41,7 +41,7 @@ static int crux_mhi_shm_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
+	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
 	ret = remap_pfn_range(vma, vma->vm_start,
 			      (shm.phys >> PAGE_SHIFT) + vma->vm_pgoff,
 			      len, vma->vm_page_prot);
@@ -74,7 +74,7 @@ static const struct file_operations crux_mhi_shm_fops = {
 	.mmap = crux_mhi_shm_mmap,
 	.unlocked_ioctl = crux_mhi_shm_ioctl,
 	.compat_ioctl = crux_mhi_shm_ioctl,
-	.llseek = no_llseek,
+	.llseek = noop_llseek,
 };
 
 static struct miscdevice crux_mhi_shm_dev = {
