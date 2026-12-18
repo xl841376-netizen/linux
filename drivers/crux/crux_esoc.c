@@ -101,6 +101,20 @@ enum crux_esoc_notify {
 
 /* 时序（照原厂 sdx50m 那一套；单位 ms） */
 #define T_RESET_WARM		150	/* ESOC_RESET / PWR_ON 里的脉冲 */
+
+/*
+ * X50 运行时（modem dep = UP）如果被 AP 直接复位/下电，QLINK 会被硬拆，
+ * 触发 AP 侧 rflm_qlnk_ls assert。默认拒绝，必须先让 QLINK 下线；
+ * 调试时可显式允许。reset_hold_ms 可调，用于模拟慢启动/覆盖默认 150ms。
+ */
+static bool hot_reset_allowed;
+module_param(hot_reset_allowed, bool, 0644);
+MODULE_PARM_DESC(hot_reset_allowed,
+		 "Allow CRUX_ESOC_RESET/PWR_OFF while the modem subsystem is running");
+
+static unsigned int reset_hold_ms = T_RESET_WARM;
+module_param(reset_hold_ms, uint, 0644);
+MODULE_PARM_DESC(reset_hold_ms, "RESET low pulse width in ms (default 150)");
 #define T_RESET_COLD		600	/* cold reset */
 #define T_PON_SETTLE		150	/* 放开复位后等基带稳定 */
 #define T_POFF_HOLD		300	/* 断电时按住不放之后 */
@@ -692,13 +706,31 @@ static int x50_do_cmd(struct crux_esoc *e, unsigned int cmd)
 		ret = x50_power_on(e);
 		break;
 	case CRUX_ESOC_RESET:
-		ret = x50_reset_do(e, T_RESET_WARM);
+		if (!hot_reset_allowed &&
+		    crux_dep_get("modem") == CRUX_DEP_UP) {
+			dev_err(e->dev,
+				"%s: refusing RESET: modem subsystem is RUNNING (QLINK would be torn down -> rflm_qlnk_ls assert). Bring QLINK down first, then echo 1 > /sys/module/crux_esoc/parameters/hot_reset_allowed\n",
+				DEV_NAME);
+			ret = -EBUSY;
+			break;
+		}
+		ret = x50_reset_do(e, reset_hold_ms);
 		if (!ret)
 			x50_queue_req(e, CRUX_ESOC_REQ_IMG);
 		break;
 	case CRUX_ESOC_PWR_OFF:
+		if (!hot_reset_allowed &&
+		    crux_dep_get("modem") == CRUX_DEP_UP) {
+			dev_err(e->dev,
+				"%s: refusing PWR_OFF: modem subsystem is RUNNING (QLINK would be torn down -> rflm_qlnk_ls assert). Bring QLINK down first, then echo 1 > /sys/module/crux_esoc/parameters/hot_reset_allowed\n",
+				DEV_NAME);
+			ret = -EBUSY;
+			break;
+		}
+		ret = x50_power_off(e, false);
+		break;
 	case CRUX_ESOC_FORCE_PWR_OFF:
-		ret = x50_power_off(e, cmd == CRUX_ESOC_FORCE_PWR_OFF);
+		ret = x50_power_off(e, true);
 		break;
 	case CRUX_ESOC_PREPARE_DEBUG:
 	case CRUX_ESOC_EXE_DEBUG:

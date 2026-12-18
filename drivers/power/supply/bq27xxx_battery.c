@@ -1939,6 +1939,14 @@ static bool bq27xxx_reconcile = true;
 module_param_named(reconcile, bq27xxx_reconcile, bool, 0644);
 MODULE_PARM_DESC(reconcile, "crux: enable full-charge reconcile / OCV fallback");
 
+/*
+ * 满充锁存默认关闭：旧实现用 4.30V/10min 直接锁 SOC=100，直到放到 4.25V
+ * 才解锁，会在 4.25~4.30V 区间制造"虚 100%"。需要该行为时显式打开。
+ */
+static bool bq27xxx_full_latch = false;
+module_param_named(full_latch, bq27xxx_full_latch, bool, 0644);
+MODULE_PARM_DESC(full_latch, "crux: latch SOC=100 after held full voltage (default off)");
+
 /* 单节 4.35V 体系的静置 OCV 曲线（保守取值，宁低勿高） */
 static int bq27xxx_soc_from_voltage(int uv)
 {
@@ -1968,8 +1976,9 @@ static int bq27xxx_soc_from_voltage(int uv)
 /*
  * 从候选里挑一个可信的 FCC（µAh）：
  *   候选 = 芯片学到的 FCC、手工 fcc_override、设计容量
- *   规则 = 覆盖值当上限；超出 [design/2, design*1.1] 的一律判为不可信，
- *          回落到设计容量。raw 回传芯片原始值，供上层判断是否需要兜底。
+ *   规则 = 芯片 FCC 在 [design/2, design*1.1] 内就用芯片值；
+ *          只有芯片值缺失/不可信时才用可信的覆盖值，最后回落设计容量。
+ *          raw 回传芯片原始值，供上层判断是否需要兜底。
  */
 static int bq27xxx_effective_fcc(struct bq27xxx_device_info *di, int *raw)
 {
@@ -1983,13 +1992,17 @@ static int bq27xxx_effective_fcc(struct bq27xxx_device_info *di, int *raw)
 	if (raw)
 		*raw = fcc;
 
-	if (crux_fcc_override_mah > 0 &&
-	    (fcc <= 0 || fcc > crux_fcc_override_mah * 1000))
-		fcc = crux_fcc_override_mah * 1000;
+	if (design <= 0 ||
+	    fcc <= 0 || fcc < design / 2 || fcc > design * 11 / 10) {
+		int override = crux_fcc_override_mah * 1000;
 
-	if (design > 0 &&
-	    (fcc <= 0 || fcc < design / 2 || fcc > design * 11 / 10))
-		fcc = design;
+		if (override > 0 &&
+		    (design <= 0 ||
+		     (override >= design / 2 && override <= design * 11 / 10)))
+			fcc = override;
+		else if (design > 0)
+			fcc = design;
+	}
 
 	return fcc;
 }
@@ -2019,8 +2032,8 @@ static void bq27xxx_battery_reconcile(struct bq27xxx_device_info *di)
 	    cur.intval < BQ27XXX_FULL_CURR_UA) {
 		if (!di->full_since) {
 			di->full_since = jiffies;
-		} else if (!di->capacity_full_latched &&
-			   time_after(jiffies, di->full_since + BQ27XXX_FULL_HOLD)) {
+	} else if (bq27xxx_full_latch && !di->capacity_full_latched &&
+		   time_after(jiffies, di->full_since + BQ27XXX_FULL_HOLD)) {
 			di->capacity_full_latched = true;
 			dev_info(di->dev,
 				 "reconcile: %dmV held %dmin at %dmA, latched full (SOC=100, FCC=%dmAh)\n",
@@ -2325,16 +2338,16 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 			val->intval = di->ocv_soc;
 			break;
 		}
-		/* 有覆盖值时用"剩余容量 / 覆盖 FCC"重算百分比，避免芯片 SOC
-		 * 在 DF 被清过后长期卡在 0~1%。
+		/* 用选出的有效 FCC 重算百分比，避免芯片 SOC 在 DF 被清过后
+		 * 长期卡在 0~1%，同时不能拿旧的 fcc_override 直接当分母。
 		 */
-		if (crux_fcc_override_mah > 0) {
+		if (di->learned_fcc_ua > 0) {
 			union power_supply_propval rc;
 			int cap;
 
 			if (!bq27xxx_battery_read_rc(di, &rc) && rc.intval > 0) {
 				cap = DIV_ROUND_CLOSEST(rc.intval * 100,
-							crux_fcc_override_mah * 1000);
+							di->learned_fcc_ua);
 				val->intval = cap < 0 ? 0 : (cap > 100 ? 100 : cap);
 				break;
 			}

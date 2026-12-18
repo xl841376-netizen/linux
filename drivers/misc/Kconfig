@@ -598,4 +598,12 @@ config MHI_USERCHAN
 
 	  If unsure, say N.
 
+config CRUX_MHI_SHAREDMEM
+	tristate "Expose X50 MHI shared-memory region to userspace"
+	depends on ARCH_QCOM
+	help
+	  Character device /dev/crux_mhi_shm for the reserved x50 MHI region.
+	  Userspace EFS responder maps it and reads the physical address/size
+	  through the GET_INFO ioctl.
+
 endmenu
