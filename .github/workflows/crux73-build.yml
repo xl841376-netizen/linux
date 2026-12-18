@@ -2,6 +2,11 @@ name: crux73-build
 
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "创建公开 Release"
+        type: boolean
+        default: false
   push:
     branches: [ crux-sm8150-73 ]
     paths:
@@ -162,7 +167,7 @@ jobs:
           if-no-files-found: error
 
       - name: 发 Release
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
