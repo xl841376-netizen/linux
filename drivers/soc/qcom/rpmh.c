@@ -19,10 +19,78 @@
 #include <linux/wait.h>
 
 #include <soc/qcom/rpmh.h>
+#include <linux/crux_rpmh.h>
 
 #include "rpmh-internal.h"
 
 #define RPMH_TIMEOUT_MS			msecs_to_jiffies(10000)
+
+static const struct crux_rpmh_obs_ops *crux_rpmh_obs;
+static DEFINE_SPINLOCK(crux_rpmh_obs_lock);
+
+int crux_rpmh_obs_register(const struct crux_rpmh_obs_ops *ops)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	if (!ops)
+		return -EINVAL;
+	spin_lock_irqsave(&crux_rpmh_obs_lock, flags);
+	if (crux_rpmh_obs)
+		ret = -EBUSY;
+	else
+		crux_rpmh_obs = ops;
+	spin_unlock_irqrestore(&crux_rpmh_obs_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(crux_rpmh_obs_register);
+
+void crux_rpmh_obs_unregister(const struct crux_rpmh_obs_ops *ops)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&crux_rpmh_obs_lock, flags);
+	if (crux_rpmh_obs == ops)
+		crux_rpmh_obs = NULL;
+	spin_unlock_irqrestore(&crux_rpmh_obs_lock, flags);
+}
+EXPORT_SYMBOL_GPL(crux_rpmh_obs_unregister);
+
+void crux_rpmh_obs_sent(u32 addr, u8 tcs, u8 cmd, u8 state, u32 msgid)
+{
+	const struct crux_rpmh_obs_ops *ops = READ_ONCE(crux_rpmh_obs);
+
+	if (ops && ops->sent)
+		ops->sent(addr, tcs, cmd, state, msgid);
+}
+EXPORT_SYMBOL_GPL(crux_rpmh_obs_sent);
+
+void crux_rpmh_obs_done(u8 tcs)
+{
+	const struct crux_rpmh_obs_ops *ops = READ_ONCE(crux_rpmh_obs);
+
+	if (ops && ops->done)
+		ops->done(tcs);
+}
+EXPORT_SYMBOL_GPL(crux_rpmh_obs_done);
+
+void crux_rpmh_obs_wait_start(const struct tcs_request *msg)
+{
+	const struct crux_rpmh_obs_ops *ops = READ_ONCE(crux_rpmh_obs);
+
+	if (ops && ops->wait_start)
+		ops->wait_start(msg);
+}
+EXPORT_SYMBOL_GPL(crux_rpmh_obs_wait_start);
+
+void crux_rpmh_obs_wait_end(const struct tcs_request *msg, bool timed_out)
+{
+	const struct crux_rpmh_obs_ops *ops = READ_ONCE(crux_rpmh_obs);
+
+	if (ops && ops->wait_end)
+		ops->wait_end(msg, timed_out);
+}
+EXPORT_SYMBOL_GPL(crux_rpmh_obs_wait_end);
 
 #define DEFINE_RPMH_MSG_ONSTACK(device, s, q, name)	\
 	struct rpmh_request name = {			\
@@ -297,7 +365,9 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
 	if (ret)
 		return ret;
 
+	crux_rpmh_obs_wait_start(&rpm_msg.msg);
 	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+	crux_rpmh_obs_wait_end(&rpm_msg.msg, !ret);
 	WARN_ON(!ret);
 	return (ret > 0) ? 0 : -ETIMEDOUT;
 }

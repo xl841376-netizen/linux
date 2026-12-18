@@ -40,3 +40,14 @@ config MHI_SAHARA
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called mhi_sahara.
+
+config MHI_SAHARA_SDX50M
+	tristate "MHI SAHARA pipe driver for Qualcomm SDX50M"
+	depends on MHI_BUS
+	help
+	  SDX50M variant: exposes the SAHARA firmware-loading pipe as
+	  /dev/mhi_pipe_2.  The EFS channel is left to mhi_userchan and the
+	  userspace EFS responder, matching the current device stack.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called mhi_sahara_sdx50m.

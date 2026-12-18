@@ -25,3 +25,15 @@ config NPUCC_SM8150
 	depends on ARCH_QCOM && COMMON_CLK
 	help
 	  为 NPU 子系统提供 npucc 时钟控制器（npucc-sm8150）。
+
+config CRUX_X50_TIMING
+	tristate "crux X50 boot/event timing observation"
+	depends on ARCH_QCOM
+	depends on CRUX_ESOC
+	help
+	  /proc/crux_x50_timing and /proc/crux_x50_timing_marks, fed by the
+	  esoc notifier. Observation only, never owns GPIOs.
+
+config CRUX_RPMH_WATCH
+	tristate "crux RPMh no-response observation"
+	depends on ARCH_QCOM

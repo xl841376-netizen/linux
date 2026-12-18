@@ -40,6 +40,8 @@
 #include <linux/jiffies.h>
 #include <linux/ioctl.h>
 #include <linux/crux_dep.h>
+#include <linux/crux_esoc.h>
+#include <linux/notifier.h>
 
 #define DEV_NAME		"crux-esoc"
 
@@ -115,6 +117,7 @@ MODULE_PARM_DESC(hot_reset_allowed,
 static unsigned int reset_hold_ms = T_RESET_WARM;
 module_param(reset_hold_ms, uint, 0644);
 MODULE_PARM_DESC(reset_hold_ms, "RESET low pulse width in ms (default 150)");
+
 #define T_RESET_COLD		600	/* cold reset */
 #define T_PON_SETTLE		150	/* 放开复位后等基带稳定 */
 #define T_POFF_HOLD		300	/* 断电时按住不放之后 */
@@ -167,6 +170,7 @@ struct crux_esoc {
 	atomic_t cmd_busy;
 	/* 原厂 esoc-mdm 那套：STATUS 双沿监控 + 异常复位恢复 */
 	int status_irq;
+	int errfatal_irq;
 	bool mdm_ready;
 	bool img_xfer_done;	/* 已收到 IMG_XFER_DONE */
 	bool boot_done;		/* 已收到 BOOT_DONE */
@@ -174,6 +178,42 @@ struct crux_esoc {
 	struct work_struct resume_work;
 	struct work_struct pon_work;
 };
+
+static RAW_NOTIFIER_HEAD(crux_esoc_chain);
+static struct crux_esoc *crux_esoc_current;
+
+static void crux_esoc_notify(struct crux_esoc *e, enum crux_esoc_evt evt)
+{
+	raw_notifier_call_chain(&crux_esoc_chain, evt, e);
+}
+
+int crux_esoc_register_notifier(struct notifier_block *nb)
+{
+	return raw_notifier_chain_register(&crux_esoc_chain, nb);
+}
+EXPORT_SYMBOL_GPL(crux_esoc_register_notifier);
+
+int crux_esoc_unregister_notifier(struct notifier_block *nb)
+{
+	return raw_notifier_chain_unregister(&crux_esoc_chain, nb);
+}
+EXPORT_SYMBOL_GPL(crux_esoc_unregister_notifier);
+
+bool crux_esoc_get_state(bool *powered, bool *mission, bool *mdm_ready)
+{
+	struct crux_esoc *e = READ_ONCE(crux_esoc_current);
+
+	if (!e)
+		return false;
+	if (powered)
+		*powered = e->powered;
+	if (mission)
+		*mission = e->boot_done;
+	if (mdm_ready)
+		*mdm_ready = e->mdm_ready;
+	return true;
+}
+EXPORT_SYMBOL_GPL(crux_esoc_get_state);
 
 /* ---- GPIO 小工具 ---- */
 
@@ -355,6 +395,7 @@ static int x50_power_on(struct crux_esoc *e)
 
 	/* 4) 告诉用户态：基带在 SBL，等镜像 */
 	x50_queue_req(e, CRUX_ESOC_REQ_IMG);
+	crux_esoc_notify(e, CRUX_ESOC_EVT_POWER_ON);
 	return 0;
 }
 
@@ -480,6 +521,7 @@ static int x50_do_notify(struct crux_esoc *e, unsigned int note)
 	case CRUX_ESOC_IMG_XFER_DONE:
 		dev_info(e->dev, "%s: notify IMG_XFER_DONE (firmware fed)\n", DEV_NAME);
 		e->img_xfer_done = true;
+		crux_esoc_notify(e, CRUX_ESOC_EVT_IMG_XFER_DONE);
 		/* [crux 2026-10-19] 原厂只在 BOOT_DONE(进任务模式) 做一次
 		 * D3hot->D0+重训。这里原来也做，等于 3 秒内重训两次，
 		 * 第二次前置条件已破坏 → AER → 整机重启。
@@ -488,16 +530,20 @@ static int x50_do_notify(struct crux_esoc *e, unsigned int note)
 	case CRUX_ESOC_BOOT_DONE:
 		dev_info(e->dev, "%s: notify BOOT_DONE (mission mode)\n", DEV_NAME);
 		e->boot_done = true;
+		crux_esoc_notify(e, CRUX_ESOC_EVT_BOOT_DONE);
 		x50_pcie_boot_resume(e, "boot-done");
 		return 0;
 	case CRUX_ESOC_BOOT_FAIL:
 		dev_err(e->dev, "%s: notify BOOT_FAIL\n", DEV_NAME);
+		crux_esoc_notify(e, CRUX_ESOC_EVT_BOOT_FAIL);
 		return 0;
 	case CRUX_ESOC_PRIMARY_CRASH:
 		dev_err(e->dev, "%s: notify PRIMARY_CRASH\n", DEV_NAME);
+		crux_esoc_notify(e, CRUX_ESOC_EVT_MDM_CRASH);
 		return 0;
 	case CRUX_ESOC_PRIMARY_REBOOT:
 		dev_info(e->dev, "%s: notify PRIMARY_REBOOT\n", DEV_NAME);
+		crux_esoc_notify(e, CRUX_ESOC_EVT_UNEXPECTED_RESET);
 		return 0;
 	default:
 		dev_info(e->dev, "%s: notify %u (ignored)\n", DEV_NAME, note);
@@ -562,6 +608,7 @@ static irqreturn_t x50_status_irq(int irq, void *data)
 	if (!high && e->powered) {
 		dev_err(e->dev, "%s: unexpected reset (STATUS fell while powered)\n",
 			DEV_NAME);
+		crux_esoc_notify(e, CRUX_ESOC_EVT_UNEXPECTED_RESET);
 		if (auto_recover)
 			schedule_work(&e->resume_work);
 		else
@@ -570,8 +617,18 @@ static irqreturn_t x50_status_irq(int irq, void *data)
 				 DEV_NAME);
 	} else if (high) {
 		dev_info(e->dev, "%s: STATUS high (modem boot done)\n", DEV_NAME);
+		crux_esoc_notify(e, CRUX_ESOC_EVT_RUN_STATE);
 	}
 
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t x50_errfatal_irq(int irq, void *data)
+{
+	struct crux_esoc *e = data;
+
+	dev_err(e->dev, "%s: ERRFATAL asserted\n", DEV_NAME);
+	crux_esoc_notify(e, CRUX_ESOC_EVT_ERR_FATAL);
 	return IRQ_HANDLED;
 }
 
@@ -650,6 +707,7 @@ static int x50_power_off(struct crux_esoc *e, bool force)
 
 	e->powered = false;
 	crux_dep_set("x50_power", CRUX_DEP_DOWN);
+	crux_esoc_notify(e, CRUX_ESOC_EVT_POWER_OFF);
 	return 0;
 }
 
@@ -904,6 +962,21 @@ static int crux_esoc_probe(struct platform_device *pdev)
 		dev_warn(dev, "%s: no irq for mdm2ap-status (poll only)\n", DEV_NAME);
 	}
 
+	e->errfatal_irq = gpiod_to_irq(e->gpio[GP_MDM_ERRFATAL]);
+	if (e->errfatal_irq >= 0) {
+		ret = devm_request_threaded_irq(dev, e->errfatal_irq, NULL,
+						x50_errfatal_irq,
+						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+						"crux-esoc-errfatal", e);
+		if (ret)
+			dev_err(dev, "%s: cannot request ERRFATAL irq %d: %d\n",
+				DEV_NAME, e->errfatal_irq, ret);
+		else
+			dev_info(dev, "%s: ERRFATAL irq %d registered (rising)\n",
+				 DEV_NAME, e->errfatal_irq);
+	}
+	crux_esoc_current = e;
+
 	dev_info(dev, "%s ready: /dev/%s\n", DEV_NAME, DEV_NAME);
 	dev_info(dev, "%s gpios: reset=%s ap_status=%s ap_errfatal=%s mdm_status=%s mdm_errfatal=%s\n",
 		 DEV_NAME, gp_con_ids[GP_RESET], gp_con_ids[GP_AP_STATUS],
@@ -920,6 +993,8 @@ static void crux_esoc_remove(struct platform_device *pdev)
 	misc_deregister(&e->mdev);
 	cancel_work_sync(&e->resume_work);
 	cancel_work_sync(&e->pon_work);
+	if (crux_esoc_current == e)
+		crux_esoc_current = NULL;
 	dev_info(&pdev->dev, "%s removed\n", DEV_NAME);
 }
 

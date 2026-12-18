@@ -6,3 +6,4 @@ obj-$(CONFIG_MHI_BUS_PCI_GENERIC) += mhi_pci_generic.o
 mhi_pci_generic-y += pci_generic.o
 
 obj-$(CONFIG_MHI_SAHARA) += mhi_sahara.o
+obj-$(CONFIG_MHI_SAHARA_SDX50M) += mhi_sahara_sdx50m.o
