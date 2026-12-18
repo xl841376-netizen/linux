@@ -10,6 +10,8 @@
  * It never touches GPIO ownership.
  */
 #include <linux/module.h>
+#include <linux/bitops.h>
+#include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>

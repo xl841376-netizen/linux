@@ -6,6 +6,7 @@
  * hooks and exports the two debugfs files used by the device tools.
  */
 #include <linux/module.h>
+#include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>

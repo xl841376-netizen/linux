@@ -101,14 +101,17 @@ jobs:
           # IPA / MHI / X50
           chk CONFIG_QCOM_IPA y
           chk CONFIG_MHI_BUS m
-          chk CONFIG_MHI_SAHARA m
+          chk CONFIG_MHI_SAHARA_SDX50M m
           # 电池电量计 I2C 传输层
           chk CONFIG_BATTERY_BQ27XXX y
           chk CONFIG_BATTERY_BQ27XXX_I2C y
           # 自研
           chk CONFIG_CRUX_DEP y
+          chk CONFIG_CRUX_ESOC y
+          chk CONFIG_CRUX_X50_TIMING m
+          chk CONFIG_CRUX_RPMH_WATCH m
+          chk CONFIG_CRUX_MHI_SHAREDMEM y
           # 原本是 tree 外编译的 4 个驱动，现已纳入 drivers/crux 与 drivers/net/ipa
-          chk CONFIG_CRUX_ESOC m
           chk CONFIG_MSM_NPU m
           chk CONFIG_NPUCC_SM8150 m
           chk CONFIG_IPA_MHI_PROXY m
