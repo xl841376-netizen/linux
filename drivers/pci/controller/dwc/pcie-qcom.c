@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/crux_esoc.h>
 #include <linux/crc8.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -1100,6 +1101,212 @@ err_disable_regulators:
 	return ret;
 }
 
+/*
+ * [crux] SM8150/X50 variant recovered from the running image.
+ * Compared with init_2_7_0 it replaces the SYS_CTRL read/modify/write
+ * with a direct value and clears BYPASS instead of setting it.
+ */
+static int qcom_pcie_init_sm8150(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct dw_pcie *pci = pcie->pci;
+	struct device *dev = pci->dev;
+	u32 val;
+	int ret;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(res->supplies), res->supplies);
+	if (ret < 0) {
+		dev_err(dev, "cannot enable regulators\n");
+		return ret;
+	}
+
+	ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
+	if (ret < 0)
+		goto err_disable_regulators;
+
+	ret = reset_control_assert(res->rst);
+	if (ret) {
+		dev_err(dev, "reset assert failed (%d)\n", ret);
+		goto err_disable_clocks;
+	}
+
+	usleep_range(1000, 1500);
+
+	ret = reset_control_deassert(res->rst);
+	if (ret) {
+		dev_err(dev, "reset deassert failed (%d)\n", ret);
+		goto err_disable_clocks;
+	}
+
+	usleep_range(1000, 1500);
+
+	writel(DEVICE_TYPE_RC, pcie->parf + PARF_DEVICE_TYPE);
+
+	val = readl(pcie->parf + PARF_PHY_CTRL);
+	val &= ~PHY_TEST_PWR_DOWN;
+	writel(val, pcie->parf + PARF_PHY_CTRL);
+
+	qcom_pcie_configure_dbi_atu_base(pcie);
+
+	writel(0x365e, pcie->parf + PARF_SYS_CTRL);
+
+	val = readl(pcie->parf + PARF_MHI_CLOCK_RESET_CTRL);
+	val &= ~BYPASS;
+	writel(val, pcie->parf + PARF_MHI_CLOCK_RESET_CTRL);
+
+	val = readl(pcie->parf + PARF_PM_CTRL);
+	val &= ~REQ_NOT_ENTR_L1;
+	writel(val, pcie->parf + PARF_PM_CTRL);
+
+	pci->l1ss_support = true;
+
+	val = readl(pcie->parf + PARF_AXI_MSTR_WR_ADDR_HALT_V2);
+	val |= EN;
+	writel(val, pcie->parf + PARF_AXI_MSTR_WR_ADDR_HALT_V2);
+
+	return 0;
+err_disable_clocks:
+	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+err_disable_regulators:
+	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
+
+	return ret;
+}
+
+static struct qcom_pcie *qcom_pcie_from_pdev(struct pci_dev *pdev)
+{
+	struct pci_bus *bus;
+
+	if (!pdev || !pdev->bus)
+		return NULL;
+	bus = pdev->bus;
+	while (bus->parent)
+		bus = bus->parent;
+	if (!bus->bridge)
+		return NULL;
+	return dev_get_drvdata(bus->bridge);
+}
+
+/*
+ * X50 PCIe link speed control.  This is an exported helper (it has no
+ * in-image caller); the sequence follows the running SM8150 firmware
+ * image, including the vendor DBI/PM_CTRL handshake.
+ */
+int qcom_pcie_x50_bw_scale_dev(struct pci_dev *pdev, u16 speed, u16 width)
+{
+	struct qcom_pcie *qpcie = qcom_pcie_from_pdev(pdev);
+	struct dw_pcie *pci;
+	struct pci_dev *ep;
+	u32 lnkcap, ltssm, val;
+	u16 lnkctl, lnkctl2, lnksta;
+	u8 cap, now;
+	int i, tries;
+
+	if (!qpcie || !qpcie->pci)
+		return -ENODEV;
+	pci = qpcie->pci;
+
+	if (speed <= 1)
+		return -EINVAL;
+
+	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	if (!cap)
+		return -EIO;
+
+	lnkcap = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKCAP, 4);
+	if (speed > (lnkcap & PCI_EXP_LNKCAP_SLS)) {
+		dev_err(pci->dev,
+			"[crux] X50 bw scale: reject speed %u (max %u)\n",
+			speed, lnkcap & PCI_EXP_LNKCAP_SLS);
+		return -EINVAL;
+	}
+
+	now = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKSTA, 2) & 0xf;
+	if (now == speed)
+		return 0;
+
+	dev_info(pci->dev,
+		 "[crux] X50 bw scale: device asked speed %u width %u (now %u)\n",
+		 speed, width, now);
+
+	lnkctl = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKCTL, 2);
+	dw_pcie_write_dbi(pci, cap + PCI_EXP_LNKCTL, 2, lnkctl & ~0x2);
+	val = readl(qpcie->parf + PARF_PM_CTRL);
+	writel((val & 0xffff) | 0x20, qpcie->parf + PARF_PM_CTRL);
+
+	ltssm = 0;
+	for (i = 0; i < 1001; i++) {
+		ltssm = readl(qpcie->parf + PARF_LTSSM);
+		if ((ltssm & 0x3f) == 0x11)
+			break;
+		usleep_range(100, 105);
+	}
+	if (i == 1001) {
+		dev_err(pci->dev,
+			"[crux] X50 bw scale: link did not reach L0 (LTSSM %08x)\n",
+			ltssm);
+		val = readl(qpcie->parf + PARF_PM_CTRL);
+		writel(val & ~0x20, qpcie->parf + PARF_PM_CTRL);
+		dw_pcie_write_dbi(pci, cap + PCI_EXP_LNKCTL, 2, lnkctl);
+		return -EIO;
+	}
+
+	ep = pci_get_device(0x17cb, 0x305, NULL);
+	if (ep) {
+		if (ep->pcie_cap) {
+			pci_read_config_word(ep,
+					     ep->pcie_cap + PCI_EXP_LNKCTL2,
+					     &lnkctl2);
+			lnkctl2 = (lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | speed;
+			pci_write_config_word(ep,
+					      ep->pcie_cap + PCI_EXP_LNKCTL2,
+					      lnkctl2);
+		}
+		pci_dev_put(ep);
+	}
+
+	val = dw_pcie_read_dbi(pci, 0x8bc, 4);
+	dw_pcie_write_dbi(pci, 0x8bc, 4, val | 1);
+	lnkctl2 = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKCTL2, 2);
+	lnkctl2 = (lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | speed;
+	dw_pcie_write_dbi(pci, cap + PCI_EXP_LNKCTL2, 2, lnkctl2);
+	val = dw_pcie_read_dbi(pci, 0x8bc, 4);
+	dw_pcie_write_dbi(pci, 0x8bc, 4, val & ~1);
+	msleep(200);
+
+	for (tries = 0; tries < 5; tries++) {
+		val = dw_pcie_read_dbi(pci, 0x8bc, 4);
+		dw_pcie_write_dbi(pci, 0x8bc, 4, val | 1);
+		lnkctl2 = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKCTL, 2);
+		dw_pcie_write_dbi(pci, cap + PCI_EXP_LNKCTL, 2,
+				  lnkctl2 | 0x20);
+		val = dw_pcie_read_dbi(pci, 0x8bc, 4);
+		dw_pcie_write_dbi(pci, 0x8bc, 4, val & ~1);
+		msleep(200);
+		lnksta = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKSTA, 2);
+		if ((lnksta & 0xf) >= speed)
+			break;
+	}
+
+	lnkctl2 = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKCTL, 2);
+	dw_pcie_write_dbi(pci, cap + PCI_EXP_LNKCTL, 2,
+			  (lnkctl & 0x2) | (lnkctl2 & ~0x2));
+	val = readl(qpcie->parf + PARF_PM_CTRL);
+	writel(val & ~0x20, qpcie->parf + PARF_PM_CTRL);
+
+	lnksta = dw_pcie_read_dbi(pci, cap + PCI_EXP_LNKSTA, 2);
+	now = lnksta & 0xf;
+	dev_warn(pci->dev,
+		 "[crux] X50 bw scale: target Gen%u, now %u GT/s x%u (tried=%d)\n",
+		 speed, pcie_get_link_speed(now),
+		 (lnksta >> 4) & 0x3f, tries);
+	if (now < speed)
+		return -EIO;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_x50_bw_scale_dev);
+
 static int qcom_pcie_post_init_2_7_0(struct qcom_pcie *pcie)
 {
 	const struct qcom_pcie_cfg *pcie_cfg = pcie->cfg;
@@ -1597,6 +1804,17 @@ static const struct qcom_pcie_ops ops_1_9_0 = {
 };
 
 /* Qcom IP rev.: 1.21.0  Synopsys IP rev.: 5.60a */
+/* [crux] SM8150/X50: same as 1.9.0, but with the custom SM8150 init. */
+static const struct qcom_pcie_ops ops_sm8150 = {
+	.get_resources = qcom_pcie_get_resources_2_7_0,
+	.init = qcom_pcie_init_sm8150,
+	.post_init = qcom_pcie_post_init_2_7_0,
+	.host_post_init = qcom_pcie_host_post_init_2_7_0,
+	.deinit = qcom_pcie_deinit_2_7_0,
+	.ltssm_enable = qcom_pcie_2_3_2_ltssm_enable,
+	.config_sid = qcom_pcie_config_sid_1_9_0,
+};
+
 static const struct qcom_pcie_ops ops_1_21_0 = {
 	.get_resources = qcom_pcie_get_resources_2_7_0,
 	.init = qcom_pcie_init_2_7_0,
@@ -1621,6 +1839,10 @@ static const struct qcom_pcie_cfg cfg_1_0_0 = {
 
 static const struct qcom_pcie_cfg cfg_1_9_0 = {
 	.ops = &ops_1_9_0,
+};
+
+static const struct qcom_pcie_cfg cfg_sm8150 = {
+	.ops = &ops_sm8150,
 };
 
 static const struct qcom_pcie_cfg cfg_1_34_0 = {
@@ -2312,6 +2534,10 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		goto err_phy_exit;
 	}
 
+	/* [crux] let qcom_pcie_x50_* helpers recover the driver from a bus. */
+	if (pp->bridge)
+		dev_set_drvdata(&pp->bridge->dev, pcie);
+
 	irq = platform_get_irq_byname_optional(pdev, "global");
 	if (irq > 0) {
 		const char *name;
@@ -2508,7 +2734,7 @@ static const struct of_device_id qcom_pcie_match[] = {
 	{ .compatible = "qcom,pcie-sc8280xp", .data = &cfg_sc8280xp },
 	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
 	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
-	{ .compatible = "qcom,pcie-sm8150", .data = &cfg_1_9_0 },
+	{ .compatible = "qcom,pcie-sm8150", .data = &cfg_sm8150 },
 	{ .compatible = "qcom,pcie-sm8250", .data = &cfg_1_9_0 },
 	{ .compatible = "qcom,pcie-sm8350", .data = &cfg_1_9_0 },
 	{ .compatible = "qcom,pcie-sm8450-pcie0", .data = &cfg_1_9_0 },

@@ -164,7 +164,12 @@ static unsigned int health_check_fail_max = FTS_HEALTH_CHECK_FAIL_MAX_DEFAULT;
 static bool health_oneshot;
 module_param(health_check_fail_max, uint, 0644);
 MODULE_PARM_DESC(health_check_fail_max, "Consecutive IC read failures before recovery (default 3)");
+static unsigned int auto_recover_sec;
+module_param(auto_recover_sec, uint, 0644);
+MODULE_PARM_DESC(auto_recover_sec,
+		 "Periodic forced touch recovery interval in seconds, 0 disables (default 0)");
 static void fts_health_check_work(struct work_struct *work);
+static void fts_auto_recover_work(struct work_struct *work);
 
 /**
   * Release all the touches in the linux input subsystem
@@ -5144,6 +5149,33 @@ requeue:
   * Suspend work function which clean all the touches from Linux input system
   * and prepare the ground to disabling the sensing or enter in gesture mode
   */
+static void fts_auto_recover_work(struct work_struct *work)
+{
+	struct fts_ts_info *info = container_of(work, struct fts_ts_info,
+						auto_recover_work.work);
+	unsigned int sec = READ_ONCE(auto_recover_sec);
+
+	if (!sec)
+		return;
+
+	if (info->sensor_sleep || work_busy(&info->fwu_work.work)) {
+		queue_delayed_work(info->event_wq, &info->auto_recover_work,
+				   msecs_to_jiffies(sec * 1000));
+		return;
+	}
+
+	pr_info("[FTS] auto recover: force cold recovery\n");
+	release_all_touches(info);
+	cancel_delayed_work(&info->health_work);
+	fts_sense_retry_cold(info);
+	info->health_fail_cnt = 0;
+	if (health_check_ms)
+		queue_delayed_work(info->event_wq, &info->health_work,
+				   msecs_to_jiffies(health_check_ms));
+	queue_delayed_work(info->event_wq, &info->auto_recover_work,
+				   msecs_to_jiffies(sec * 1000));
+}
+
 static void fts_suspend_work(struct work_struct *work)
 {
 	struct fts_ts_info *info;
@@ -5880,6 +5912,7 @@ static int fts_probe(struct spi_device *client)
 	INIT_DELAYED_WORK(&info->water_recover_work, fts_water_recover_work);	/* [crux] */
 	INIT_WORK(&info->suspend_work, fts_suspend_work);
 	INIT_DELAYED_WORK(&info->health_work, fts_health_check_work);
+	INIT_DELAYED_WORK(&info->auto_recover_work, fts_auto_recover_work);
 
 	init_completion(&info->bus_resumed);
 	complete_all(&info->bus_resumed);
@@ -6134,6 +6167,9 @@ static int fts_probe(struct spi_device *client)
 	if (health_check_ms)
 		queue_delayed_work(info->event_wq, &info->health_work,
 				   msecs_to_jiffies(health_check_ms));
+	if (auto_recover_sec)
+		queue_delayed_work(info->event_wq, &info->auto_recover_work,
+				   msecs_to_jiffies(auto_recover_sec * 1000));
 
 	info->touchsim.wq = alloc_workqueue("fts-heatmap_test-queue",
 					WQ_UNBOUND | WQ_HIGHPRI |
@@ -6230,6 +6266,7 @@ static void fts_remove(struct spi_device *client)
 	sysfs_remove_group(&client->dev.kobj, &info->attrs);
 
 	cancel_delayed_work_sync(&info->health_work);
+	cancel_delayed_work_sync(&info->auto_recover_work);
 
 	/* remove interrupt and event handlers */
 	fts_interrupt_uninstall(info);
@@ -6328,6 +6365,7 @@ static void fts_park_for_shutdown(struct fts_ts_info *info, unsigned int src_bit
 	cancel_work_sync(&info->suspend_work);
 	cancel_work_sync(&info->resume_work);
 	cancel_delayed_work_sync(&info->health_work);
+	cancel_delayed_work_sync(&info->auto_recover_work);
 
 	if (info->client)
 		disable_irq_nosync(info->client->irq);

@@ -417,6 +417,7 @@ struct fts_ts_info {
 
 	struct delayed_work fwu_work;	/* Work for fw update */
 	struct delayed_work health_work;	/* crux: IC health check work */
+	struct delayed_work auto_recover_work;	/* crux: optional periodic recovery */
 	int health_fail_cnt;	/* crux: consecutive failed IC health checks */
 	bool fts_parked;	/* crux: 关机 park 已做（两条路都走它，幂等） */
 	unsigned int suspend_cnt;	/* crux: suspend count for diagnostics */

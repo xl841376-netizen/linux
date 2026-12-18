@@ -5,6 +5,8 @@
 #include <linux/notifier.h>
 #include <linux/types.h>
 
+struct pci_dev;
+
 enum crux_esoc_evt {
 	CRUX_ESOC_EVT_RUN_STATE = 0,
 	CRUX_ESOC_EVT_UNEXPECTED_RESET,
@@ -27,5 +29,7 @@ int crux_esoc_unregister_notifier(struct notifier_block *nb);
  * Returns false if the esoc device has not probed yet.
  */
 bool crux_esoc_get_state(bool *powered, bool *mission, bool *mdm_ready);
+bool qcom_pcie_x50_link_up(void);
+int qcom_pcie_x50_bw_scale_dev(struct pci_dev *pdev, u16 speed, u16 width);
 
 #endif

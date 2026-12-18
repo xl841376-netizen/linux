@@ -41,6 +41,7 @@
 #include <linux/stdarg.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/crux_shutdown.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 
 #define CRUX_REPORT_SIZE	32768
 #define CRUX_REASON_MAX		64
@@ -706,6 +707,21 @@ static void crux_report_flush_file(const char *tag)
 		 tag, n);
 }
 
+void crux_halt_pmic_arbiter(void)
+{
+	int ret = qcom_scm_disable_pmic_arbiter();
+
+	if (ret == -EOPNOTSUPP)
+		crux_shutdown_report("msm-pshold",
+				     "PMIC arbiter halt unsupported by SCM");
+	else if (ret)
+		crux_shutdown_report("msm-pshold",
+				     "PMIC arbiter halt failed (%d)", ret);
+	else
+		crux_shutdown_report("msm-pshold", "PMIC arbiter halted");
+}
+EXPORT_SYMBOL_GPL(crux_halt_pmic_arbiter);
+
 static int crux_poweroff(struct sys_off_data *data)
 {
 	if (crux_cut_started)
@@ -728,6 +744,7 @@ static int crux_poweroff(struct sys_off_data *data)
 	crux_report_flush_file("enter");
 
 	if (crux_pshold) {
+		crux_halt_pmic_arbiter();
 		crux_pon_force_type(true);
 		crux_shutdown_report("agent", "PON=SHUTDOWN, PS_HOLD low @%#lx",
 				     crux_pshold_pa);

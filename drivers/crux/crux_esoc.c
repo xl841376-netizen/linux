@@ -33,6 +33,8 @@
 #include <linux/pm_runtime.h>
 #include <linux/workqueue.h>
 #include <linux/completion.h>
+#include <linux/notifier.h>
+#include <linux/namei.h>
 #include <linux/atomic.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -177,25 +179,40 @@ struct crux_esoc {
 	bool pcie_resumed;	/* [crux] 已经做过一次 D3hot->D0+重训 */
 	struct work_struct resume_work;
 	struct work_struct pon_work;
+	/* [crux] 原厂状态机补全：USB 枚举后的 STATUS 去抖与 ERRFATAL 恢复 */
+	struct delayed_work status_debounce_work;
+	struct work_struct errfatal_recovery_work;
+	unsigned long transition_deadline;
+	unsigned long power_off_jiffies;
+	const char *transition_name;
+	unsigned int status_extend_count;
+	struct atomic_notifier_head notifier;
 };
 
-static RAW_NOTIFIER_HEAD(crux_esoc_chain);
 static struct crux_esoc *crux_esoc_current;
 
 static void crux_esoc_notify(struct crux_esoc *e, enum crux_esoc_evt evt)
 {
-	raw_notifier_call_chain(&crux_esoc_chain, evt, e);
+	atomic_notifier_call_chain(&e->notifier, evt, NULL);
 }
 
 int crux_esoc_register_notifier(struct notifier_block *nb)
 {
-	return raw_notifier_chain_register(&crux_esoc_chain, nb);
+	struct crux_esoc *e = READ_ONCE(crux_esoc_current);
+
+	if (!e)
+		return -ENODEV;
+	return atomic_notifier_chain_register(&e->notifier, nb);
 }
 EXPORT_SYMBOL_GPL(crux_esoc_register_notifier);
 
 int crux_esoc_unregister_notifier(struct notifier_block *nb)
 {
-	return raw_notifier_chain_unregister(&crux_esoc_chain, nb);
+	struct crux_esoc *e = READ_ONCE(crux_esoc_current);
+
+	if (!e)
+		return -ENODEV;
+	return atomic_notifier_chain_unregister(&e->notifier, nb);
 }
 EXPORT_SYMBOL_GPL(crux_esoc_unregister_notifier);
 
@@ -214,6 +231,16 @@ bool crux_esoc_get_state(bool *powered, bool *mission, bool *mdm_ready)
 	return true;
 }
 EXPORT_SYMBOL_GPL(crux_esoc_get_state);
+
+bool qcom_pcie_x50_link_up(void)
+{
+	struct crux_esoc *e = READ_ONCE(crux_esoc_current);
+
+	if (!e)
+		return false;
+	return e->powered && e->pcie_resumed;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_x50_link_up);
 
 /* ---- GPIO 小工具 ---- */
 
@@ -341,10 +368,27 @@ static void x50_queue_req(struct crux_esoc *e, u32 req)
 
 static bool x50_wait_status(struct crux_esoc *e, bool high, unsigned int timeout_ms);
 static void x50_resume_work(struct work_struct *w);
+static void x50_status_debounce_work(struct work_struct *w);
+static void x50_errfatal_recovery_work(struct work_struct *w);
 
 static int x50_power_on(struct crux_esoc *e)
 {
 	dev_info(e->dev, "%s: PWR_ON\n", DEV_NAME);
+
+	if (e->power_off_jiffies) {
+		unsigned long ready = e->power_off_jiffies +
+				      msecs_to_jiffies(3000);
+
+		if (time_before(jiffies, ready)) {
+			unsigned int remain = jiffies_to_msecs(ready - jiffies);
+
+			dev_info(e->dev,
+				 "%s: cooldown after power-off, wait %ums\n",
+				 DEV_NAME, remain);
+			crux_esoc_notify(e, CRUX_ESOC_EVT_COOLDOWN_QUEUED);
+			msleep(remain);
+		}
+	}
 
 	/* [crux] 预检通过才动基带：PCIe host 没就绪时拉电源只会得到一个
 	 * 永远不枚举的端点，所以这里直接拒绝，让用户态/内核重试。
@@ -387,6 +431,8 @@ static int x50_power_on(struct crux_esoc *e)
 	schedule_work(&e->pon_work);
 	e->powered = true;
 	e->mdm_ready = !!gpiod_get_value(e->gpio[GP_MDM_STATUS]);
+	e->transition_deadline = jiffies + msecs_to_jiffies(120000);
+	e->transition_name = "PON";
 	/* 依赖契约：告诉 MHI/IPA 侧“模组已上电，可以开始枚举” */
 	crux_dep_set("x50_power", CRUX_DEP_UP);
 
@@ -589,9 +635,11 @@ static void x50_resume_work(struct work_struct *w)
 	dev_err(e->dev, "%s: modem dropped STATUS low, recovering (MHI off first)\n",
 		DEV_NAME);
 	crux_dep_set("x50_power", CRUX_DEP_DOWN);
+	crux_esoc_notify(e, CRUX_ESOC_EVT_POWER_OFF);
 	x50_pci_down(e);
 	e->powered = false;
 	e->mdm_ready = false;
+	e->pcie_resumed = false;
 
 	if (!x50_wait_status(e, false, 10000))
 		dev_err(e->dev, "%s: STATUS still low after 10s\n", DEV_NAME);
@@ -600,25 +648,125 @@ static void x50_resume_work(struct work_struct *w)
 	mutex_unlock(&e->lock);
 }
 
+static bool x50_mhi_child_present(const char *path)
+{
+	struct path p;
+
+	if (kern_path(path, LOOKUP_FOLLOW, &p))
+		return false;
+	path_put(&p);
+	return true;
+}
+
+static void x50_status_debounce_work(struct work_struct *w)
+{
+	struct crux_esoc *e = container_of(w, struct crux_esoc,
+					  status_debounce_work.work);
+	const char *state;
+	struct pci_dev *pdev;
+	bool status_low, ep_present, mhi_present, active;
+
+	mutex_lock(&e->lock);
+	if (!e->powered) {
+		mutex_unlock(&e->lock);
+		return;
+	}
+
+	status_low = !gpiod_get_value(e->gpio[GP_MDM_STATUS]);
+	pdev = pci_get_device(X50_PCI_VENDOR, X50_PCI_DEV_ENDPOINT, NULL);
+	ep_present = pdev != NULL;
+	if (pdev)
+		pci_dev_put(pdev);
+	mhi_present = x50_mhi_child_present("/sys/bus/mhi/devices/mhi0_EFS") ||
+		      x50_mhi_child_present("/sys/bus/mhi/devices/mhi0_IPCR");
+	active = ep_present && mhi_present;
+
+	if (!status_low) {
+		mutex_unlock(&e->lock);
+		return;
+	}
+
+	if (ep_present)
+		state = active ?
+			"STATUS low but device active (EP + MHI alive)" :
+			"STATUS low, EP present but MHI children gone (half-dead)";
+	else
+		state = "STATUS low + PCIe endpoint gone";
+
+	if (e->transition_deadline) {
+		if (time_before(jiffies, e->transition_deadline)) {
+			dev_info(e->dev,
+				 "%s: STATUS still low but in transition '%s' window, ignored\n",
+				 DEV_NAME, e->transition_name ?: "?");
+			mutex_unlock(&e->lock);
+			return;
+		}
+		dev_warn(e->dev,
+			 "%s: transition '%s' window expired (STATUS still low would be a real reset)\n",
+			 DEV_NAME, e->transition_name ?: "?");
+		e->transition_deadline = 0;
+		e->transition_name = NULL;
+	}
+
+	if (!e->pcie_resumed) {
+		mutex_unlock(&e->lock);
+		return;
+	}
+
+	if (active) {
+		if (e->status_extend_count < 12) {
+			e->status_extend_count++;
+			dev_info(e->dev,
+				 "%s: STATUS low but device still active (%s), extend #%u/%u by %dms\n",
+				 DEV_NAME, state, e->status_extend_count, 12, 5000);
+			mod_delayed_work(system_wq, &e->status_debounce_work,
+					 msecs_to_jiffies(5000));
+			mutex_unlock(&e->lock);
+			return;
+		}
+		dev_warn(e->dev,
+			 "%s: STATUS low, device looks active but extend limit %u reached, escalate to userspace\n",
+			 DEV_NAME, 12);
+		e->status_extend_count = 0;
+	} else {
+		dev_err(e->dev,
+			"%s: unexpected reset confirmed after %dms debounce (%s, extends=%u)\n",
+			DEV_NAME, 2000, state, e->status_extend_count);
+		e->status_extend_count = 0;
+		crux_esoc_notify(e, CRUX_ESOC_EVT_UNEXPECTED_RESET);
+	}
+
+	if (auto_recover)
+		schedule_work(&e->resume_work);
+	else
+		dev_warn(e->dev,
+			 "%s: auto_recover=0, event left to userspace (crux-qmi)\n",
+			 DEV_NAME);
+	mutex_unlock(&e->lock);
+}
+
 static irqreturn_t x50_status_irq(int irq, void *data)
 {
 	struct crux_esoc *e = data;
 	bool high = !!gpiod_get_value(e->gpio[GP_MDM_STATUS]);
 
-	if (!high && e->powered) {
-		dev_err(e->dev, "%s: unexpected reset (STATUS fell while powered)\n",
-			DEV_NAME);
-		crux_esoc_notify(e, CRUX_ESOC_EVT_UNEXPECTED_RESET);
-		if (auto_recover)
-			schedule_work(&e->resume_work);
-		else
-			dev_warn(e->dev,
-				 "%s: auto_recover=0, event left to userspace (crux-qmi)\n",
-				 DEV_NAME);
-	} else if (high) {
+	if (high) {
+		e->status_extend_count = 0;
+		if (e->transition_deadline && e->transition_name &&
+		    !strcmp(e->transition_name, "PON")) {
+			dev_info(e->dev,
+				 "%s: exit transition '%s' (STATUS high)\n",
+				 DEV_NAME, e->transition_name);
+			e->transition_deadline = 0;
+			e->transition_name = NULL;
+		}
 		dev_info(e->dev, "%s: STATUS high (modem boot done)\n", DEV_NAME);
-		crux_esoc_notify(e, CRUX_ESOC_EVT_RUN_STATE);
+		return IRQ_HANDLED;
 	}
+
+	if (e->powered && e->pcie_resumed)
+		mod_delayed_work(system_wq, &e->status_debounce_work,
+				 msecs_to_jiffies(2000));
 
 	return IRQ_HANDLED;
 }
@@ -627,8 +775,13 @@ static irqreturn_t x50_errfatal_irq(int irq, void *data)
 {
 	struct crux_esoc *e = data;
 
-	dev_err(e->dev, "%s: ERRFATAL asserted\n", DEV_NAME);
-	crux_esoc_notify(e, CRUX_ESOC_EVT_ERR_FATAL);
+	if (!e->pcie_resumed)
+		return IRQ_HANDLED;
+
+	dev_err(e->dev, "%s: X50 sent ERRFATAL (fatal error)\n", DEV_NAME);
+	crux_esoc_notify(e, CRUX_ESOC_EVT_MDM_CRASH);
+	if (e->pcie_resumed && !work_busy(&e->errfatal_recovery_work))
+		schedule_work(&e->errfatal_recovery_work);
 	return IRQ_HANDLED;
 }
 
@@ -639,10 +792,12 @@ static void x50_pon_wait_work(struct work_struct *w)
 
 	if (x50_wait_status(e, true, 120000)) {
 		e->mdm_ready = true;
+		crux_esoc_notify(e, CRUX_ESOC_EVT_RUN_STATE);
 		dev_info(e->dev, "%s: PON_SUCCESS (STATUS high, %s)\n",
 			 DEV_NAME, e->powered ? "powered" : "not powered");
 	} else {
 		e->mdm_ready = false;
+		crux_esoc_notify(e, CRUX_ESOC_EVT_BOOT_FAIL);
 		dev_err(e->dev, "%s: PON_FAIL (STATUS not high in 120s)\n",
 			DEV_NAME);
 	}
@@ -685,6 +840,7 @@ static int x50_power_off(struct crux_esoc *e, bool force)
 {
 	dev_info(e->dev, "%s: %s\n", DEV_NAME,
 		 force ? "FORCE_PWR_OFF" : "PWR_OFF");
+	e->power_off_jiffies = jiffies;
 
 	/*
 	 * FORCE 语义 = 原厂 "Pull the reset line low to turn off the device"：
@@ -709,6 +865,45 @@ static int x50_power_off(struct crux_esoc *e, bool force)
 	crux_dep_set("x50_power", CRUX_DEP_DOWN);
 	crux_esoc_notify(e, CRUX_ESOC_EVT_POWER_OFF);
 	return 0;
+}
+
+static void x50_errfatal_recovery_work(struct work_struct *w)
+{
+	struct crux_esoc *e = container_of(w, struct crux_esoc,
+					  errfatal_recovery_work);
+	unsigned long timeout = jiffies + msecs_to_jiffies(30000);
+	bool status_low = false;
+
+	dev_info(e->dev,
+		 "[A164] ERRFATAL recovery: waiting for STATUS natural low (max %ums)\n",
+		 30000);
+	while (time_before(jiffies, timeout)) {
+		if (!gpiod_get_value(e->gpio[GP_MDM_STATUS])) {
+			status_low = true;
+			break;
+		}
+		msleep(100);
+	}
+	if (status_low)
+		dev_info(e->dev, "[A164] STATUS low confirmed, powering off\n");
+	else
+		dev_warn(e->dev,
+			 "[A164] STATUS still high after %ums, force power-off anyway\n",
+			 30000);
+
+	mutex_lock(&e->lock);
+	e->pcie_resumed = false;
+	x50_power_off(e, true);
+	mutex_unlock(&e->lock);
+
+	msleep(1000);
+
+	mutex_lock(&e->lock);
+	x50_power_on(e);
+	mutex_unlock(&e->lock);
+
+	dev_info(e->dev,
+		 "[A164] ERRFATAL recovery done: X50 re-powered, REQ_IMG expected\n");
 }
 
 static int x50_do_cmd(struct crux_esoc *e, unsigned int cmd);
@@ -908,6 +1103,7 @@ static int crux_esoc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	e->dev = dev;
+	ATOMIC_INIT_NOTIFIER_HEAD(&e->notifier);
 	mutex_init(&e->lock);
 	init_waitqueue_head(&e->wq);
 	INIT_WORK(&e->cmd_work, x50_cmd_worker);
@@ -915,6 +1111,8 @@ static int crux_esoc_probe(struct platform_device *pdev)
 	atomic_set(&e->cmd_busy, 0);
 	INIT_WORK(&e->resume_work, x50_resume_work);
 	INIT_WORK(&e->pon_work, x50_pon_wait_work);
+	INIT_WORK(&e->errfatal_recovery_work, x50_errfatal_recovery_work);
+	INIT_DELAYED_WORK(&e->status_debounce_work, x50_status_debounce_work);
 
 	/* DT 里的 pinctrl-names = default/mdm_active/mdm_suspend */
 	if (IS_ERR(devm_pinctrl_get_select_default(dev)))
@@ -993,6 +1191,8 @@ static void crux_esoc_remove(struct platform_device *pdev)
 	misc_deregister(&e->mdev);
 	cancel_work_sync(&e->resume_work);
 	cancel_work_sync(&e->pon_work);
+	cancel_work_sync(&e->errfatal_recovery_work);
+	cancel_delayed_work_sync(&e->status_debounce_work);
 	if (crux_esoc_current == e)
 		crux_esoc_current = NULL;
 	dev_info(&pdev->dev, "%s removed\n", DEV_NAME);

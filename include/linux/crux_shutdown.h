@@ -72,6 +72,7 @@ void crux_shutdown_mark_fts_parked(unsigned int bits);
 
 void crux_pon_force_type(bool shutdown);
 void crux_pshold_cut(void);
+void crux_halt_pmic_arbiter(void);
 
 /*
  * [crux 2026-09-25] X50 链路状态（只读 RC 本地寄存器，不产生端点 MMIO）。

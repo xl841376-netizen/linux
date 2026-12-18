@@ -72,6 +72,7 @@ static int msm_pshold_step(enum crux_shutdown_action action, void *data)
 	crux_shutdown_report("msm-pshold", "PS_HOLD pulled low (%s)",
 			     crux_shutdown_action_name(action));
 
+	crux_halt_pmic_arbiter();
 	writel(0, msm_ps_hold);
 
 	for (;;)
@@ -90,6 +91,7 @@ void crux_pshold_cut(void)
 	if (!msm_ps_hold)
 		return;
 
+	crux_halt_pmic_arbiter();
 	writel(0, msm_ps_hold);
 }
 EXPORT_SYMBOL_GPL(crux_pshold_cut);

@@ -523,6 +523,37 @@ void qcom_scm_cpu_power_down(u32 flags)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_cpu_power_down);
 
+/**
+ * qcom_scm_disable_pmic_arbiter() - Stop PMIC arbitration
+ *
+ * Ask the secure world to put the PMIC arbiter into a state in which
+ * PS_HOLD can be driven low without the arbiter fighting the AP.
+ */
+int qcom_scm_disable_pmic_arbiter(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_PMIC,
+		.cmd = QCOM_SCM_PMIC_DISABLE_ARBITER,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = 0,
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+	int ret;
+
+	if (!__scm)
+		return -ENODEV;
+
+	if (!__qcom_scm_is_call_available(__scm->dev, desc.svc, desc.cmd))
+		return -EOPNOTSUPP;
+
+	ret = qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+	if (ret)
+		pr_err("qcom_scm: disable pmic arbiter failed: %d\n", ret);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_disable_pmic_arbiter);
+
 static int qcom_scm_disable_sdi(void)
 {
 	int ret;
