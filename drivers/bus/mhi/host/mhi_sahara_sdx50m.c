@@ -49,6 +49,7 @@
 #define SAHARA_END_IMAGE_CMD		4
 #define SAHARA_DONE_CMD		5
 #define SAHARA_DONE_RESP_CMD		6
+#define SAHARA_MEMORY_DEBUG_CMD		9
 #define SAHARA_MEMORY_READ_CMD		10
 #define SAHARA_SWITCH_MODE_CMD		12
 #define SAHARA_CMD_EXEC_RESP_CMD	14
@@ -1661,7 +1662,7 @@ static int sahara_find_image(struct sahara_context *context, u32 image_id)
 {
 	const char *name, *fw_name, *efs_name;
 	char fwname[64], path[256], simpath[256];
-	struct firmware *probe_fw = NULL;
+	const struct firmware *probe_fw = NULL;
 	struct file *f;
 	loff_t size;
 	char *dirs, *p, *dir;
