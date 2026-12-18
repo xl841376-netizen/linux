@@ -117,7 +117,7 @@
 		reg = <0>;
 		status = "okay";
 
-		vddio-supply = <&touch_vddio_vreg>;
+		vddio-supply = <&panel_vddio_vreg>;
 		vcie-supply = <&disp_vci_vreg_f1x>;
 		vci-supply = <&disp_vci_vreg>;
 

@@ -2,13 +2,12 @@
 /* 我们自己建的（原厂没有对应节点 / 我们自己的本地调节器与辅助节点） */
 
 &soc {
-	touch_vddio_vreg: touch_vddio_vreg {
+	panel_vddio_vreg: panel_vddio_vreg {
 		compatible = "regulator-fixed";
-		regulator-name = "disp_vddio_vreg";
-		startup-delay-us = <4000>;
-		enable-active-high;
-		regulator-boot-on;
-		gpio = <&tlmm 31 0>;
+		regulator-name = "panel_vddio_vreg";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
 	 };
 	vdd_boost_vreg: vdd_boost_vreg {
 		compatible = "regulator-fixed";

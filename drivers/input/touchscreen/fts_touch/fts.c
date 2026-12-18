@@ -6340,10 +6340,10 @@ static void fts_park_for_shutdown(struct fts_ts_info *info, unsigned int src_bit
 	info->sensor_sleep = true;
 
 	/*
-	 * Report: hand back this device's share of the shared rails so
-	 * the enable count can drain. vdd is shared with the DSI panel
-	 * and avdd with PCIe, so only our own reference is dropped here;
-	 * the rails go down once every consumer has reported in.
+	 * Report: hand back this device's references so the enable count
+	 * can drain. avdd is shared with PCIe, so only our own reference
+	 * is dropped here; the rail goes down once every consumer has
+	 * reported in.
 	 */
 	fts_enable_reg(info, false);
 	fts_get_reg(info, false);
