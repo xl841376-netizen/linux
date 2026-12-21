@@ -33,8 +33,27 @@
 #include <linux/usb/role.h>
 #include <linux/usb/tcpm.h>
 #include <linux/usb/typec_altmode.h>
+#include <linux/workqueue.h>
 
 #include <uapi/linux/sched/types.h>
+
+/*
+ * PPS sources may hard reset when the sink does not send Get_PPS_Status
+ * at least every tPPSRequest (10 s). Poll with margin.
+ *
+ * TODO(verify): this 8 s poll is a pending fix for the 100W charger's
+ * ~14 s PPS hard reset. Image94/#7 booted it, but the PPS 10V/3A (30 W)
+ * path was disabled under the 27 W cap and the battery was at 99%
+ * (CP off by SOC >= 95 / VBAT > 4.30 V), so the PPS + CP high-power path
+ * is NOT yet verified. When re-enabling PPS, test at SOC < 95% and
+ * VBAT < 4.30 V:
+ *   - PPS 10V/3A held > 60 s with no ~14 s PD hard reset;
+ *   - CP smb5_hs=true and both SMB1390 pumps hw=on;
+ *   - battery current and temperature sane.
+ * The 9V/3A fixed PD contract was verified to hold with CP off at 99%.
+ * The PD/PPS handshake/tier alone does not prove the CP is active.
+ */
+#define PPS_STATUS_POLL_MS	8000
 
 #define FOREACH_STATE(S)			\
 	S(INVALID_STATE),			\
@@ -533,6 +552,7 @@ struct tcpm_port {
 	struct kthread_work event_work;
 	struct hrtimer state_machine_timer;
 	struct kthread_work state_machine;
+	struct delayed_work pps_status_work;
 	struct hrtimer vdm_state_machine_timer;
 	struct kthread_work vdm_state_machine;
 	struct hrtimer enable_frs_timer;
@@ -1802,6 +1822,22 @@ static void tcpm_set_state(struct tcpm_port *port, enum tcpm_state state,
 		if (!port->state_machine_running)
 			mod_tcpm_delayed_work(port, 0);
 	}
+}
+
+static void tcpm_pps_status_work(struct work_struct *work)
+{
+	struct tcpm_port *port = container_of(to_delayed_work(work),
+					      struct tcpm_port, pps_status_work);
+
+	mutex_lock(&port->lock);
+	if (port->registered && port->pps_data.active) {
+		if (port->state == SNK_READY &&
+		    port->delayed_state == INVALID_STATE)
+			tcpm_set_state(port, GET_PPS_STATUS_SEND, 0);
+		mod_delayed_work(system_wq, &port->pps_status_work,
+				 msecs_to_jiffies(PPS_STATUS_POLL_MS));
+	}
+	mutex_unlock(&port->lock);
 }
 
 static void tcpm_set_state_cond(struct tcpm_port *port, enum tcpm_state state,
@@ -3918,6 +3954,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		case SNK_NEGOTIATE_CAPABILITIES:
 			port->pps_data.active = false;
 			port->spr_avs_data.active = false;
+			cancel_delayed_work(&port->pps_status_work);
 			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
@@ -3928,6 +3965,8 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			port->req_supply_voltage = port->pps_data.req_out_volt;
 			port->req_current_limit = port->pps_data.req_op_curr;
 			power_supply_changed(port->psy);
+			mod_delayed_work(system_wq, &port->pps_status_work,
+					 msecs_to_jiffies(PPS_STATUS_POLL_MS));
 			tcpm_set_state(port, SNK_TRANSITION_SINK, 0);
 			break;
 		case SNK_NEGOTIATE_SPR_AVS_CAPABILITIES:
@@ -5172,6 +5211,8 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->attached = false;
 	port->pd_capable = false;
 	port->pps_data.supported = false;
+	port->pps_data.active = false;
+	cancel_delayed_work(&port->pps_status_work);
 	tcpm_set_partner_usb_comm_capable(port, false);
 
 	/*
@@ -8893,6 +8934,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	sched_set_fifo(port->wq->task);
 
 	kthread_init_work(&port->state_machine, tcpm_state_machine_work);
+	INIT_DELAYED_WORK(&port->pps_status_work, tcpm_pps_status_work);
 	kthread_init_work(&port->vdm_state_machine, vdm_state_machine_work);
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
@@ -8996,6 +9038,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	int i;
 
 	port->registered = false;
+	cancel_delayed_work_sync(&port->pps_status_work);
 	kthread_destroy_worker(port->wq);
 
 	hrtimer_cancel(&port->vdm_discovery_timer);
