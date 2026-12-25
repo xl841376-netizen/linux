@@ -111,7 +111,7 @@ struct device *getDev(void)
   * slave
   * @return client if it was previously set or NULL in all the other cases
   */
-struct i2c_client *getClient()
+struct i2c_client *getClient(void)
 {
 	if (client != NULL)
 		return (struct i2c_client *)client;
@@ -124,7 +124,7 @@ struct i2c_client *getClient()
   * slave
   * @return client if it was previously set or NULL in all the other cases
   */
-struct spi_device *getClient()
+struct spi_device *getClient(void)
 {
 	if (client != NULL)
 		return (struct spi_device *)client;
