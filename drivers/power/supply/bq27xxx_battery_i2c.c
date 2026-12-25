@@ -119,10 +119,39 @@ static int bq27xxx_battery_i2c_write(struct bq27xxx_device_info *di, u8 reg,
 static u8 crux_mac_buf[CRUX_MAC_MAX];
 static int crux_mac_len;
 
+static int crux_bq_write_reg_byte(struct i2c_client *client, u8 reg, u8 val)
+{
+	u8 b[2] = { reg, val };
+	struct i2c_msg m = {
+		.addr = client->addr,
+		.flags = 0,
+		.len = sizeof(b),
+		.buf = b,
+	};
+
+	return i2c_transfer(client->adapter, &m, 1) == 1 ? 0 : -EIO;
+}
+
 static int crux_bq_mac_word_cmd(struct i2c_client *client, u8 command, u16 cmd)
 {
 	u8 b[3];
 	struct i2c_msg m;
+	int ret;
+
+	/*
+	 * The BQ27Z561 accepts an AltManufacturerAccess command as two
+	 * separate byte writes: command low byte at 0x3e, high byte at
+	 * 0x3f.  Writing it as one word only updates the low byte, which
+	 * works for QMAX (0x0075) but not for commands whose high byte is
+	 * non-zero (Ra table 0x40c0).
+	 */
+	if (command == 0x3e) {
+		ret = crux_bq_write_reg_byte(client, 0x3e, cmd & 0xff);
+		if (ret)
+			return ret;
+		usleep_range(5000, 6000);
+		return crux_bq_write_reg_byte(client, 0x3f, cmd >> 8);
+	}
 
 	b[0] = command;		/* 0x00 ManufacturerAccess / 0x3E AltManufacturerAccess */
 	b[1] = (u8)(cmd & 0xff);
@@ -280,32 +309,214 @@ static ssize_t mac_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(mac);
 
-/* 手工 FCC 覆盖值（mAh），0 = 不覆盖，用芯片值 */
-int crux_fcc_override_mah;
-EXPORT_SYMBOL_GPL(crux_fcc_override_mah);
+/*
+ * BQ27Z561 real hardware-state diagnostics.
+ * These are read-only calibration inputs; they do not estimate capacity.
+ */
+#define BQ27Z561_REG_SOH		0x2e
+#define BQ27Z561_MAC_CMD_QMAX		0x0075
+#define BQ27Z561_MAC_CMD_RA_TABLE	0x40c0
 
-static ssize_t fcc_override_show(struct device *dev,
-				 struct device_attribute *attr, char *buf)
+static int crux_bq_mac_read(struct i2c_client *client, u16 cmd, u8 *out,
+			    int len)
 {
-	(void)dev;
-	(void)attr;
-	return sysfs_emit(buf, "%d\n", crux_fcc_override_mah);
-}
+	int ret;
 
-static ssize_t fcc_override_store(struct device *dev,
-				  struct device_attribute *attr,
-				  const char *buf, size_t count)
-{
-	int v;
-	(void)dev;
-	(void)attr;
-
-	if (kstrtoint(buf, 0, &v) || v < 0)
+	if (len != CRUX_MAC_MAX)
 		return -EINVAL;
-	crux_fcc_override_mah = v;
-	return count;
+
+	/*
+	 * The gauge accepts the MAC command as a two-byte word write to
+	 * AltManufacturerAccess; the subsequent 36-byte block read returns
+	 * the command echo and result.  A count-prefixed block write here
+	 * does not execute the command (it leaves the previous result).
+	 */
+	ret = crux_bq_mac_word_cmd(client, 0x3e, cmd);
+	if (ret)
+		return ret;
+	usleep_range(20000, 25000);
+	ret = crux_bq_block_read(client, out, len);
+	if (ret)
+		return ret;
+
+	/* Reject stale data from a previous command (e.g. Qmax for Ra). */
+	if ((out[0] | (out[1] << 8)) != cmd)
+		return -EIO;
+
+	return 0;
 }
-static DEVICE_ATTR_RW(fcc_override);
+
+/*
+ * The Ra table is only readable while the gauge is unsealed/full access.
+ * Keep the key configurable: some packs have a non-default key.  The
+ * driver only unseals for the duration of a Ra table read and restores
+ * the original sealed state afterwards.
+ */
+static unsigned int crux_bq_unseal_key = 0x80008000;
+module_param_named(unseal_key, crux_bq_unseal_key, uint, 0644);
+MODULE_PARM_DESC(unseal_key, "BQ27Z561 unseal key (default 0x80008000)");
+
+static int crux_bq_write_alt_word(struct i2c_client *client, u16 val)
+{
+	u8 b[3] = { 0x3e, val & 0xff, val >> 8 };
+	struct i2c_msg m = {
+		.addr = client->addr,
+		.flags = 0,
+		.len = sizeof(b),
+		.buf = b,
+	};
+
+	return i2c_transfer(client->adapter, &m, 1) == 1 ? 0 : -EIO;
+}
+
+static int crux_bq_get_seal_state(struct i2c_client *client)
+{
+	int ctrl = i2c_smbus_read_word_data(client, 0x00);
+
+	if (ctrl < 0)
+		return ctrl;
+
+	return (ctrl & 0x6000) >> 13;
+}
+
+static int crux_bq_unseal(struct i2c_client *client, u32 key)
+{
+	int ret, i;
+
+	ret = crux_bq_write_alt_word(client, key & 0xffff);
+	if (ret)
+		return ret;
+	usleep_range(5000, 6000);
+	ret = crux_bq_write_alt_word(client, (key >> 16) & 0xffff);
+	if (ret)
+		return ret;
+	usleep_range(100000, 110000);
+
+	for (i = 0; i < 100; i++) {
+		ret = crux_bq_get_seal_state(client);
+		if (ret < 0)
+			return ret;
+		if (ret == 1 || ret == 2)
+			return 0;
+		usleep_range(10000, 11000);
+	}
+
+	return -EIO;
+}
+
+static int crux_bq_seal(struct i2c_client *client)
+{
+	int ret, i;
+
+	ret = crux_bq_write_alt_word(client, 0x0030);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 100; i++) {
+		ret = crux_bq_get_seal_state(client);
+		if (ret < 0)
+			return ret;
+		if (ret == 3)
+			return 0;
+		usleep_range(10000, 11000);
+	}
+
+	return -EIO;
+}
+
+static ssize_t soh_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+	int ret;
+
+	(void)attr;
+	if (!di || di->chip != BQ27Z561)
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+	ret = bq27xxx_battery_i2c_read(di, BQ27Z561_REG_SOH, false);
+	mutex_unlock(&di->lock);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", ret);
+}
+static DEVICE_ATTR_RO(soh);
+
+static ssize_t qmax_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+	u8 data[CRUX_MAC_MAX];
+	int ret;
+
+	(void)attr;
+	if (!di || di->chip != BQ27Z561)
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+	ret = crux_bq_mac_read(client, BQ27Z561_MAC_CMD_QMAX, data,
+			       sizeof(data));
+	mutex_unlock(&di->lock);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", (data[3] << 8) | data[2]);
+}
+static DEVICE_ATTR_RO(qmax);
+
+static ssize_t ra_table_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+	u8 data[CRUX_MAC_MAX];
+	bool restore_sealed = false;
+	int ret, seal_state, i, n = 0;
+
+	(void)attr;
+	if (!di || di->chip != BQ27Z561)
+		return -ENODEV;
+
+	mutex_lock(&di->lock);
+
+	seal_state = crux_bq_get_seal_state(client);
+	if (seal_state == 3) {
+		ret = crux_bq_unseal(client, crux_bq_unseal_key);
+		if (ret) {
+			mutex_unlock(&di->lock);
+			return ret;
+		}
+		restore_sealed = true;
+	} else if (seal_state < 0) {
+		mutex_unlock(&di->lock);
+		return seal_state;
+	}
+
+	ret = crux_bq_mac_read(client, BQ27Z561_MAC_CMD_RA_TABLE, data,
+			       sizeof(data));
+
+	if (restore_sealed) {
+		seal_state = crux_bq_seal(client);
+		if (seal_state && !ret)
+			ret = seal_state;
+	}
+	mutex_unlock(&di->lock);
+	if (ret)
+		return ret;
+
+	n += sysfs_emit_at(buf, n, "Ra Flag:0x%02X\nRaTable:\n",
+			   (data[2] << 8) | data[3]);
+	for (i = 1; i < 16; i++)
+		n += sysfs_emit_at(buf, n, "%d%c",
+				   (data[2 + i * 2] << 8) | data[3 + i * 2],
+				   i == 15 ? '\n' : ' ');
+	return n;
+}
+static DEVICE_ATTR_RO(ra_table);
 
 static int bq27xxx_battery_i2c_bulk_read(struct bq27xxx_device_info *di, u8 reg,
 					 u8 *data, int len)
@@ -403,7 +614,11 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, di);
 
 	device_create_file(&client->dev, &dev_attr_mac);
-	device_create_file(&client->dev, &dev_attr_fcc_override);
+	if (di->chip == BQ27Z561) {
+		device_create_file(&client->dev, &dev_attr_soh);
+		device_create_file(&client->dev, &dev_attr_qmax);
+		device_create_file(&client->dev, &dev_attr_ra_table);
+	}
 
 
 	if (client->irq) {
@@ -416,8 +631,12 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 				"Unable to register IRQ %d error %d\n",
 				client->irq, ret);
 			device_remove_file(&client->dev, &dev_attr_mac);
-			device_remove_file(&client->dev, &dev_attr_fcc_override);
-	bq27xxx_battery_teardown(di);
+			if (di->chip == BQ27Z561) {
+				device_remove_file(&client->dev, &dev_attr_soh);
+				device_remove_file(&client->dev, &dev_attr_qmax);
+				device_remove_file(&client->dev, &dev_attr_ra_table);
+			}
+			bq27xxx_battery_teardown(di);
 			return ret;
 		}
 	}

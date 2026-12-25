@@ -107,14 +107,17 @@ enum crux_esoc_notify {
 #define T_RESET_WARM		150	/* ESOC_RESET / PWR_ON 里的脉冲 */
 
 /*
- * X50 运行时（modem dep = UP）如果被 AP 直接复位/下电，QLINK 会被硬拆，
- * 触发 AP 侧 rflm_qlnk_ls assert。默认拒绝，必须先让 QLINK 下线；
- * 调试时可显式允许。reset_hold_ms 可调，用于模拟慢启动/覆盖默认 150ms。
+ * X50 运行时（modem dep = UP）如果被 AP 直接 RESET，QLINK 会被硬拆，
+ * 触发 AP 侧 rflm_qlnk_ls assert，所以 RESET 仍默认拒绝。
+ *
+ * 正常关机例外：vendor mdm_helper 在 X50 SSCTL shutdown ACK 后执行
+ * ESOC PWR_OFF；原厂 kernel 没有 PWR_OFF 的 QLINK 保护。x50 off 也先
+ * 发 SSCTL shutdown，再走 PWR_OFF，因此 PWR_OFF 不再拒绝 modem UP。
  */
 static bool hot_reset_allowed;
 module_param(hot_reset_allowed, bool, 0644);
 MODULE_PARM_DESC(hot_reset_allowed,
-		 "Allow CRUX_ESOC_RESET/PWR_OFF while the modem subsystem is running");
+		 "Allow CRUX_ESOC_RESET while the modem subsystem is running");
 
 static unsigned int reset_hold_ms = T_RESET_WARM;
 module_param(reset_hold_ms, uint, 0644);
@@ -123,7 +126,7 @@ MODULE_PARM_DESC(reset_hold_ms, "RESET low pulse width in ms (default 150)");
 #define T_RESET_COLD		600	/* cold reset */
 #define T_PON_SETTLE		150	/* 放开复位后等基带稳定 */
 #define T_POFF_HOLD		300	/* 断电时按住不放之后 */
-/* [crux 2026-11-02] 对齐原厂 esoc-mdm-4x.c：
+/* 对齐原厂 esoc-mdm-4x.c：
  * errfatal/复位后必须等 SDI/ramdump 路径走完，原厂注释明确写着
  * "reducing it will result in booting failure of the sdx55"。
  * 原厂非下载模式 1700ms，下载模式用 ramdump_delay(2000ms)；取 2000 保险。
@@ -400,7 +403,7 @@ static int x50_power_on(struct crux_esoc *e)
 	}
 
 
-	/* [crux 2026-10-19] 用户定的规矩：
+	/* 用户定的规矩：
 	 *   首次启动（开机/冷复位上电）执行一次链路训练；
 	 *   后续只有再次冷复位时才再执行一次。
 	 * pcie_resumed 本身挡住同一次上电里的重复 notify，
@@ -451,16 +454,16 @@ static int x50_power_on(struct crux_esoc *e)
  *   （D3hot -> D0 + 链路重训）；否则模组从低功耗态醒不干净，MHI 通道
  *   上下文一直停在 pending，QMI/EFS 都不会应答。
  */
-/* [crux 2026-10-19] 重训前置条件：链路必须在 L0
+/* 重训前置条件：链路必须在 L0
  * （DL Active=1 且 Link Training=0）。
  * 记忆台账（2026-09-21 只重训版 / 09-26 D0-D3 归属）已写明：
  *   - 链路在时才 retrain；链路不在时不重训；
  *   - D3hot 之后链路离开 L0，重训前置条件会自锁；
  *   - 链路还在跑就动它 → AER 风暴 / Recovery failed / 整机重启。
  */
-/* [crux 2026-10-19] 取根端口：链路状态与重训都应在 RC 上做
+/* 取根端口：链路状态与重训都应在 RC 上做
  * （记忆 2026-09-21：retrain link via 0001:00:00.0）。
- * X50 端点自己的 LnkSta.bit13(DLLLA) 实测恒为 0（1022/1023），不可信。
+ * X50 端点的 LnkSta.bit13(DLLLA) 不作为可靠状态依据。
  */
 static struct pci_dev *x50_root_port(struct pci_dev *pdev)
 {
@@ -490,7 +493,8 @@ static bool x50_link_is_l0(struct pci_dev *pdev)
 static void x50_pcie_boot_resume(struct crux_esoc *e, const char *why)
 {
 	struct pci_dev *pdev, *rc;
-	u16 lnkctl = 0, lnksta = 0, aspm_old = 0;
+	u16 lnkctl = 0, lnkctl2 = 0, lnksta = 0, aspm_old = 0;
+	bool retrain_ok = false;
 	int i;
 
 	pdev = pci_get_device(X50_PCI_VENDOR, X50_PCI_DEV_ENDPOINT, NULL);
@@ -502,7 +506,7 @@ static void x50_pcie_boot_resume(struct crux_esoc *e, const char *why)
 
 	pm_runtime_get_sync(&pdev->dev);
 
-	/* [crux 2026-10-19] 只做一次 D3hot->D0+重训；且链路不在 L0 时不动它 */
+	/* 只做一次 D3hot->D0+重训；且链路不在 L0 时不动它 */
 	if (e->pcie_resumed) {
 		dev_info(e->dev, "%s: %s: already resumed once, skip\n",
 			 DEV_NAME, why);
@@ -516,14 +520,25 @@ static void x50_pcie_boot_resume(struct crux_esoc *e, const char *why)
 		msleep(50);
 	}
 
-	/* [crux 2026-10-19] 只有链路在 L0 才做 retrain，否则跳过（避免 AER/整机重启） */
+	/* 只有链路在 L0 才做 retrain，否则跳过（避免 AER/整机重启） */
 	if (!x50_link_is_l0(pdev)) {
 		dev_warn(e->dev, "%s: %s: link not in L0, skip retrain\n",
 			 DEV_NAME, why);
 		goto out;
 	}
 
-	/* [crux 2026-10-19] 按记忆 2026-09-23 参考实现（msm_pcie_link_retrain）：
+	/*
+	 * The X50 endpoint defaults its Target Link Speed to 5GT/s while the
+	 * SM8150 root port advertises 8GT/s.  A root-port Retrain Link alone
+	 * therefore keeps the link at Gen2.  Match the endpoint target to the
+	 * 8GT/s capability before retraining.
+	 */
+	pcie_capability_read_word(pdev, PCI_EXP_LNKCTL2, &lnkctl2);
+	pcie_capability_write_word(pdev, PCI_EXP_LNKCTL2,
+				   (lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) |
+				   PCI_EXP_LNKCTL2_TLS_8_0GT);
+
+	/* 参考实现（msm_pcie_link_retrain）：
 	 * 切速率/重训前先拦 L1(ASPM)，在根端口踩 Retrain Link，
 	 * 100ms 有界轮询，回读校验，最后放开 ASPM。
 	 */
@@ -539,14 +554,24 @@ static void x50_pcie_boot_resume(struct crux_esoc *e, const char *why)
 	for (i = 0; i < 100; i++) {
 		pcie_capability_read_word(rc, PCI_EXP_LNKSTA, &lnksta);
 		if (!(lnksta & PCI_EXP_LNKSTA_LT) &&
-		    (lnksta & PCI_EXP_LNKSTA_DLLLA))
+		    (lnksta & PCI_EXP_LNKSTA_DLLLA)) {
+			retrain_ok = true;
 			break;
+		}
 		usleep_range(900, 1100);
 	}
 
 	pcie_capability_write_word(rc, PCI_EXP_LNKCTL,
 				   (lnkctl & ~PCI_EXP_LNKCTL_ASPMC) | aspm_old);
 
+	if (!retrain_ok) {
+		dev_warn(e->dev,
+			 "%s: %s: retrain failed i=%d lnksta(RC)=0x%04x speed=%u width=%u\n",
+			 DEV_NAME, why, i, lnksta,
+			 lnksta & PCI_EXP_LNKSTA_CLS,
+			 (lnksta & PCI_EXP_LNKSTA_NLW) >> 4);
+		goto out;
+	}
 	dev_info(e->dev,
 		 "%s: %s: retrain done i=%d lnksta(RC)=0x%04x speed=%u width=%u\n",
 		 DEV_NAME, why, i, lnksta,
@@ -568,7 +593,7 @@ static int x50_do_notify(struct crux_esoc *e, unsigned int note)
 		dev_info(e->dev, "%s: notify IMG_XFER_DONE (firmware fed)\n", DEV_NAME);
 		e->img_xfer_done = true;
 		crux_esoc_notify(e, CRUX_ESOC_EVT_IMG_XFER_DONE);
-		/* [crux 2026-10-19] 原厂只在 BOOT_DONE(进任务模式) 做一次
+		/* 原厂只在 BOOT_DONE(进任务模式) 做一次
 		 * D3hot->D0+重训。这里原来也做，等于 3 秒内重训两次，
 		 * 第二次前置条件已破坏 → AER → 整机重启。
 		 */
@@ -817,7 +842,7 @@ static int x50_reset_do(struct crux_esoc *e, unsigned int ms)
 	}
 
 
-	/* [crux 2026-10-19] 冷复位允许再做一次链路训练 */
+	/* 冷复位允许再做一次链路训练 */
 	e->pcie_resumed = false;
 
 	crux_dep_set("x50_power", CRUX_DEP_DOWN);
@@ -848,7 +873,7 @@ static int x50_power_off(struct crux_esoc *e, bool force)
 	 * 用在 AP 正在关机/重启的场景：AP 马上就要断电，这里既没必要、也不能去做
 	 * mhi_power_down() + pci_stop_and_remove_bus_device() 这类可能长时间阻塞的收尾
 	 * （它们会 flush_work 等状态机走完，设备不响应时就是永久等待），
-	 * 否则整个关机流程会被卡死（实测踩过：钩子调到旧驱动的 pwr_off 路径，机器起不来）。
+	 * 否则整个关机流程会被卡死（关机钩子必须与当前关机流程幂等）。
 	 * 运行时的 RESET / PWR_ON 仍走 PWR_OFF 那条带 x50_pci_down() 的完整路径，
 	 * 那条路径上 AP 还活着，必须先让 MHI 受控下线再摘端点。
 	 */
@@ -972,14 +997,14 @@ static int x50_do_cmd(struct crux_esoc *e, unsigned int cmd)
 			x50_queue_req(e, CRUX_ESOC_REQ_IMG);
 		break;
 	case CRUX_ESOC_PWR_OFF:
-		if (!hot_reset_allowed &&
-		    crux_dep_get("modem") == CRUX_DEP_UP) {
-			dev_err(e->dev,
-				"%s: refusing PWR_OFF: modem subsystem is RUNNING (QLINK would be torn down -> rflm_qlnk_ls assert). Bring QLINK down first, then echo 1 > /sys/module/crux_esoc/parameters/hot_reset_allowed\n",
-				DEV_NAME);
-			ret = -EBUSY;
-			break;
-		}
+		/*
+		 * Vendor-compatible planned shutdown: userspace has already
+		 * completed X50 SSCTL shutdown (or an equivalent clean X50
+		 * shutdown) before asking for PWR_OFF.  x50_power_off() tears
+		 * down MHI/PCIe via x50_pci_down() before powering off, which is
+		 * the same sequence stock mdm_helper uses.  Do not stop the
+		 * internal modem.
+		 */
 		ret = x50_power_off(e, false);
 		break;
 	case CRUX_ESOC_FORCE_PWR_OFF:

@@ -2,21 +2,12 @@
 /*
  * crux: PM8150B (SMB5) 充电器驱动
  *
- * 本驱动"按原厂 qpnp-smb5 的设计思路"重写，但**不照搬其实现**（原厂 14699 行）。
- * 只吸收五条核心思想：
- *   1) 参数表化：每个可调参数 = {名字, 寄存器, min, max, step}，统一编解码，
- *      不再把电流/电压写死在代码里；
- *   2) 策略集中：probe 时按"电池状态档"一次性下发整套安全参数；
- *   3) 三层温度防护：JEITA 使能 + 温度范围状态监控 + 充电安全定时器；
- *   4) 供电优先：ICL 可调、AICL 交给 PMIC 自己做、boost 阈值抬到 3.6V 增强
- *      抗 VPH_PWR 跌落能力（对应 PON FAULT_REASON1 的 SMPL 瞬时掉电）；
- *   5) 状态变化才上报 uevent，不做无意义刷新。
+ * 采用参数化设计：每个可调参数由 {name, reg, min, max, step} 描述并统一编解码；
+ * probe 时下发安全初始策略；温度保护由软件 JEITA 使用 bq27z561 温度分档降低
+ * FCC/FV；支持 ICL/AICL、PD 电压联动和充电安全定时器。
  *
- * 相对旧版（352 行最小驱动）修正的两个硬 bug：
- *   - DCDC_BASE 0x1300 -> 0x1100。0x1300 其实是 USBIN，旧驱动把
- *     POWER_PATH_STATUS(0x110b) 读成了 USBIN 段的寄存器，状态判断全错位。
- *   - FCC 步进 25mA -> 50mA。原厂 PM8150B 参数表：max 8A / step 50mA。
- *     旧驱动按 25mA 算，写 code=60 以为是 1500mA，实际是 3000mA。
+ * 寄存器基址：DCDC_BASE=0x1100，POWER_PATH_STATUS 位于 0x110b，USBIN 基址 0x1300。
+ * FCC 步进 50mA，最大 8A（PM8150B 参数表）。
  */
 #include <linux/module.h>
 #include <linux/of.h>
@@ -144,8 +135,8 @@ static const struct smb_param crux_fcc = {
 	.name	= "fast charge current",
 	.reg	= CHGR_FAST_CHARGE_CURRENT_CFG,
 	.min_u	= 0,
-	.max_u	= 8000000,	/* 原厂 PM8150B: max 8A */
-	.step_u	= 50000,	/* 原厂: 50mA/LSB（旧驱动误用 25mA） */
+	.max_u	= 8000000,	/* PM8150B: max 8A */
+	.step_u	= 50000,	/* 50mA/LSB */
 };
 
 static const struct smb_param crux_fv = {
@@ -165,26 +156,24 @@ static const struct smb_param crux_icl = {
 	.step_u	= 50000,
 };
 
-/* 老化电池安全策略档（可在 probe 后通过 sysfs 改，重启仍按此档） */
-#define CRUX_FCC_SAFE_UA	500000	/* 500mA */
-#define CRUX_FV_SAFE_UV		4350000	/* 4.35V，满充电压上限低于 4.40V */
+/* 正常温区快充档；过冷/过热时由软件 JEITA 降到安全档或停充 */
+#define CRUX_FCC_NORMAL_UA	1500000	/* 1.5A，约 0.6C @2500mAh */
+#define CRUX_FCC_SAFE_UA	500000	/* 500mA 兜底档 */
+#define CRUX_FV_SAFE_UV		4350000	/* 安全/初始 FV；正常 FV 由策略层设置，软件 JEITA 继续降档 */
+#define CRUX_FV_CELL_MAX_UV	4450000	/* 电芯允许的正常满充电压上限 */
 #define CRUX_ICL_SDP_UA		500000	/* USB SDP 500mA */
 /*
- * 硬 JEITA 默认关闭（0）。
- * PM8150B 的 JEITA 阈值寄存器默认值是极低温度编码
- * （0x1094=0x20 / 0x1098=0x18 / 0x109c=0x0c / 0x10a0=0x03），
- * 一旦写上 JEITA_EN_CFG=0x0f 使能，PMIC 会判定电池"过热"，
- * 把充电电流（CCC）压到 0 —— 实测 38.5℃ 时 ibat=0、电池反被放电 (-450mA)。
- * 所以温度保护改由软件 JEITA 承担（按 bq27z561 真实温度分档收 FCC）。
- * 如果以后要恢复硬 JEITA，必须先正确配置 0x1094~0x10a3 的温度阈值。
+ * 硬 JEITA 关闭：PM8150B 的 JEITA 阈值寄存器未配置，直接使能会误判并停充。
+ * 温度保护由软件 JEITA 使用 bq27z561 温度实现。
  */
 #define CRUX_JEITA_EN			0x00
+
+static u32 crux_jeita_fv(int stage, u32 normal_uv);
 
 struct crux_smb5 {
 	struct device		*dev;
 	struct regmap		*regmap;
 	struct power_supply	*psy;
-	struct power_supply	*batt_psy;	/* bq27z561，用于软件 JEITA */
 	struct delayed_work	poll_work;
 	int			last_online;
 	int			last_status;
@@ -193,6 +182,7 @@ struct crux_smb5 {
 	bool			bypass_active;		/* EOC 后切旁路：停充、系统吃 VBUS */
 	unsigned long		bypass_exit;		/* 上次退出旁路的时刻 */
 	u32			pd_icl_ua;	/* 已下发的 PD 联动 ICL，0=未同步 */
+	u32			fv_uv;		/* 策略层请求的正常满充电压 */
 };
 
 /* ------------------------------------------------ 通用参数编解码（参数表化） */
@@ -239,7 +229,7 @@ static bool crux_input_online(struct crux_smb5 *chg)
 	    (v & USBIN_PLUGIN_RT_STS_BIT))
 		return true;
 
-	/* 真正的 POWER_PATH_STATUS 现在是 0x110b（旧驱动读的是 0x130b，错位） */
+	/* POWER_PATH_STATUS 位于 0x110b */
 	if (!regmap_read(chg->regmap, POWER_PATH_STATUS_REG, &v))
 		return !!(v & VALID_INPUT_POWER_SOURCE_STS_BIT);
 
@@ -350,10 +340,7 @@ static int crux_smb5_get_property(struct power_supply *psy,
 			val->intval = -1;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		if (!crux_param_read(chg, &crux_fv, &u32v))
-			val->intval = u32v;
-		else
-			val->intval = -1;
+		val->intval = chg->fv_uv;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		if (!crux_param_read(chg, &crux_icl, &u32v))
@@ -405,10 +392,14 @@ static int crux_smb5_set_property(struct power_supply *psy,
 				 crux_fcc.name, val->intval);
 		return rc;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		rc = crux_param_write(chg, &crux_fv, val->intval);
+		chg->fv_uv = clamp_t(int, val->intval,
+				     CRUX_FV_SAFE_UV, CRUX_FV_CELL_MAX_UV);
+		rc = crux_param_write(chg, &crux_fv,
+				      crux_jeita_fv(chg->last_jeita_stage,
+						    chg->fv_uv));
 		if (!rc)
-			dev_info(chg->dev, "%s -> %d uV\n",
-				 crux_fv.name, val->intval);
+			dev_info(chg->dev, "%s -> %u uV\n",
+				 crux_fv.name, chg->fv_uv);
 		return rc;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		rc = crux_param_write(chg, &crux_icl, val->intval);
@@ -448,14 +439,10 @@ static enum power_supply_property crux_smb5_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_MODEL_NAME,
-};/* ------------------------------------------ 软件 JEITA（学原厂的降级思路） */
+};/* ------------------------------------------ 软件 JEITA */
 /*
- * 原厂用硬 JEITA：PMIC 内部根据电池温度自动降 FCV/FCC（JEITA_EN_CFG）。
- * 我们这里做两件事：
- *   a) 把硬 JEITA 使能（PMIC 自己按内置阈值降级）——这是主要防线；
- *   b) 再叠一层软件 JEITA：用 bq27z561 报的电池温度分档收 FCC，
- *      因为老化电池 + 3A 大电流的组合最怕温度失控。
- * 温度单位 0.1℃，阈值参考 JEITA 常规分档（0/15/45/50℃）。
+ * 软件 JEITA：使用 bq27z561 的电池温度分档降低 FCC/FV，过冷/过热时停止充电。
+ * 温度单位 0.1℃；阈值参考 JEITA 常规分档（0/15/45/50℃）。
  */
 static int crux_jeita_stage(int temp)
 {
@@ -476,7 +463,7 @@ static u32 crux_jeita_fcc(int stage)
 	case 2:
 		return 150000;
 	case 3:
-		return CRUX_FCC_SAFE_UA;
+		return CRUX_FCC_NORMAL_UA;
 	case 4:
 		return 250000;
 	default:
@@ -484,19 +471,48 @@ static u32 crux_jeita_fcc(int stage)
 	}
 }
 
+static u32 crux_jeita_fv(int stage, u32 normal_uv)
+{
+	switch (stage) {
+	case 1:
+	case 2:
+	case 5:
+		return min(normal_uv, (u32)CRUX_FV_SAFE_UV);
+	case 4:
+		return min(normal_uv, 4400000u);
+	default:
+		return normal_uv;
+	}
+}
+
+static int crux_smb5_get_batt_prop(enum power_supply_property prop,
+				   union power_supply_propval *val)
+{
+	struct power_supply *batt_psy;
+	int ret;
+
+	/*
+	 * Do not cache this pointer: the bq27xxx device can be unbound and its
+	 * power_supply unregistered independently, which would leave us with
+	 * a stale pointer to a removed supply.
+	 */
+	batt_psy = power_supply_get_by_name("bq27z561-0");
+	if (!batt_psy)
+		return -ENODEV;
+
+	ret = power_supply_get_property(batt_psy, prop, val);
+	power_supply_put(batt_psy);
+
+	return ret;
+}
+
 static void crux_jeita_apply(struct crux_smb5 *chg)
 {
 	union power_supply_propval v;
 	int temp, stage;
-	u32 fcc;
+	u32 fcc, fv;
 
-	if (!chg->batt_psy) {
-		chg->batt_psy = power_supply_get_by_name("bq27z561-0");
-		if (!chg->batt_psy)
-			return;
-	}
-
-	if (power_supply_get_property(chg->batt_psy, POWER_SUPPLY_PROP_TEMP, &v))
+	if (crux_smb5_get_batt_prop(POWER_SUPPLY_PROP_TEMP, &v))
 		return;
 
 	temp = v.intval;
@@ -504,18 +520,21 @@ static void crux_jeita_apply(struct crux_smb5 *chg)
 	if (stage == chg->last_jeita_stage)
 		return;		/* 只在该变的时候下发 */
 
-	chg->last_jeita_stage = stage;
 	fcc = crux_jeita_fcc(stage);
+	fv = crux_jeita_fv(stage, chg->fv_uv);
 
 	if (crux_param_write(chg, &crux_fcc, fcc))
+		return;
+	if (crux_param_write(chg, &crux_fv, fv))
 		return;
 
 	/* FCC=0 时同时拉掉充电使能，保证真的停充 */
 	regmap_update_bits(chg->regmap, CHARGING_ENABLE_CMD, BIT(0),
 			   fcc ? BIT(0) : 0);
 
-	dev_info(chg->dev, "JEITA: temp=%d.%dC stage=%d fcc=%u mA%s\n",
-		 temp / 10, temp % 10, stage, fcc / 1000,
+	chg->last_jeita_stage = stage;
+	dev_info(chg->dev, "JEITA: temp=%d.%dC stage=%d fcc=%u mA fv=%u mV%s\n",
+		 temp / 10, temp % 10, stage, fcc / 1000, fv / 1000,
 		 fcc ? "" : " (charging inhibited)");
 	power_supply_changed(chg->psy);
 }
@@ -524,10 +543,7 @@ static void crux_jeita_apply(struct crux_smb5 *chg)
  * 配置 die temp 热调节源（对应下游 smb5_configure_mitigation 的 die-temp 分支）：
  *   BATIF_ADC_CHANNEL_EN_REG  BIT2 DIE_TEMP_CHANNEL_EN      —— 使能 die temp ADC 通道
  *   MISC_THERMREG_SRC_CFG_REG BIT1 DIE_ADC_SRC_EN | BIT0 DIE_CMP_SRC_EN
- *
- * 这两处不配，TEMP_RANGE_STATUS(0x1606) 的 ABOVE/WITHIN/BELOW 位就是浮的：
- * 实测 die_temp 42.7C 时该寄存器报 0x02(BELOW) 并来回跳到 0x08(ABOVE)。
- * 配好之后状态位才反映真实 die 温度区间。
+ * 配置后 TEMP_RANGE_STATUS 的区间状态位才可用。
  */
 static int crux_thermreg_init(struct crux_smb5 *chg)
 {
@@ -544,24 +560,21 @@ static int crux_thermreg_init(struct crux_smb5 *chg)
 				  THERMREG_DIE_CMP_SRC_EN_BIT);
 }
 
-/* PMIC 自身温度范围状态（原厂靠 IIO ADC 读 die_temp，我们用状态位即可） */
+/* PMIC 自身温度范围状态监控（使用状态位，不依赖 IIO ADC） */
 static void crux_check_pmic_temp(struct crux_smb5 *chg)
 {
 	unsigned int v;
 
 	/*
-	 * 0x1670 MISC_THERMREG_SRC_CFG 从未配置时，TEMP_RANGE_STATUS(0x1606)
-	 * 的 ABOVE 位不可靠（实测 die_temp 42.7C 仍报 ABOVE 并来回抖动）。
-	 * 这里只记录、不做任何动作：真过温由 PM8150B 硬件 TSD 自动保护。
-	 * 之前一置位就关 CHARGING_ENABLE，会让输入电流归零，进而诱发
-	 * 充电宝小电流自动关断 -> VBUS 消失 -> 硬复位。
+	 * TEMP_RANGE_STATUS 的 ABOVE 位依赖热源配置；这里只记录、不做充电控制。
+	 * 过温由 PM8150B 硬件 TSD 自动保护。
 	 */
 	if (regmap_read(chg->regmap, TEMP_RANGE_STATUS_REG, &v))
 		return;
 
 	if (!!(v & TEMP_ABOVE_RANGE_BIT) && !chg->digital_temp_over) {
 		chg->digital_temp_over = true;
-		dev_warn(chg->dev, "PMIC temp range: ABOVE (log only, no action)\n");
+		dev_warn(chg->dev, "PMIC temp range: ABOVE (monitor only)\n");
 	} else if (!(v & TEMP_ABOVE_RANGE_BIT) && chg->digital_temp_over) {
 		chg->digital_temp_over = false;
 		dev_warn(chg->dev, "PMIC temp range: back within range\n");
@@ -570,12 +583,9 @@ static void crux_check_pmic_temp(struct crux_smb5 *chg)
 
 /* -------------------------------------------------------------- 轮询 */
 /*
- * 原厂 smb5-lib.c：PD 合同后 smblib_usb_pd_adapter_allowance_override()
- * 写 USBIN_ADAPTER_ALLOW_OVERRIDE_REG(0x1344)，值 = FORCE_5V/9V/12V 或 CONTINUOUS。
- * 这个寄存器为 0（FORCE_NULL）时 SMB5 会把输入路径当“不允许”关掉：
- *   USBIN_PLUGIN_RT_STS=0、ICL_STATUS=0、电池放电；
- *   写入对应位后立刻恢复（实测 12V 下 0x04 → USBIN path 0x95、+448mA 充电）。
- * 所以这里每个 poll 周期按 tcpm 报的 VBUS 电压校准一次。
+ * PD 合同后，SMB5 通过 USBIN_ADAPTER_ALLOW_OVERRIDE_REG(0x1344) 允许输入电压；
+ * 寄存器为 FORCE_NULL 时输入路径可能关闭。这里按 tcpm 报告的 VBUS 选择
+ * CONTINUOUS，允许适配器输出合法电压。
  */
 static int crux_get_vbus_uv(struct crux_smb5 *chg)
 {
@@ -610,9 +620,8 @@ static void crux_update_allowance(struct crux_smb5 *chg)
 		return;
 
 	/*
-	 * 固定 CONTINUOUS：允许适配器输出任意合法电压。
-	 * 之前按"当前 VBUS"分档写 FORCE_5V，会与 tcpm 的 PD 协商互相锁死：
-	 * tcpm 想升 9V -> SMB5 只允许 5V -> VBUS 被拒 -> tcpm 退回 5V -> 永远 5V。
+	 * 使用 CONTINUOUS，允许适配器输出合法电压。
+	 * 不要按当前 VBUS 分档写 FORCE_5V，避免与 tcpm 的 PD 协商互相锁死。
 	 */
 	want = ALLOW_CONTINUOUS;
 
@@ -727,7 +736,7 @@ MODULE_PARM_DESC(bypass_resume_uv, "crux: bypass exit threshold in uV (default 4
 static void crux_bypass_apply(struct crux_smb5 *chg, int status)
 {
 	union power_supply_propval v;
-	int uv;
+	int uv, ret;
 
 	if (!crux_bypass)
 		return;
@@ -744,17 +753,10 @@ static void crux_bypass_apply(struct crux_smb5 *chg, int status)
 	if (chg->last_jeita_stage && !crux_jeita_fcc(chg->last_jeita_stage))
 		return;
 
-	if (!chg->batt_psy) {
-		chg->batt_psy = power_supply_get_by_name("bq27z561-0");
-		if (!chg->batt_psy)
-			return;
-	}
-
-	if (power_supply_get_property(chg->batt_psy,
-				      POWER_SUPPLY_PROP_VOLTAGE_NOW, &v))
-		uv = 0;
-	else
-		uv = v.intval;
+	ret = crux_smb5_get_batt_prop(POWER_SUPPLY_PROP_VOLTAGE_NOW, &v);
+	if (ret == -ENODEV)
+		return;
+	uv = ret ? 0 : v.intval;
 
 	if (!chg->bypass_active) {
 		/* 只认"真充满"：状态 TERMINATE 且电压确实在顶 */
@@ -1059,11 +1061,9 @@ static ssize_t input_current_limit_store(struct device *dev,
 static DEVICE_ATTR_RW(input_current_limit);
 
 /*
- * aicl：PMIC 的自动输入限流（AICL）开关。
- * 默认关闭（0），让 ICL 完全按我们下发的值执行。
- * 原因：实测 PD 12V 下 AICL 会把输入限流收缩到 0（ICL_STATUS_REG=0x00），
- * 造成 USB 明明在供电（USE_USBIN=1/VALID=1）却不取电，电池只能放电补足。
- * 写 1 可恢复 PMIC 自动收缩（用于极弱的充电器/劣质线材场景）。
+ * AICL：PMIC 的自动输入限流开关。
+ * 默认关闭，让 ICL 完全按设置值执行；部分 PD 输入下 AICL 会把限流收缩到 0。
+ * 写 1 可恢复 PMIC 自动收缩。
  */
 static ssize_t aicl_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
@@ -1100,23 +1100,21 @@ static DEVICE_ATTR_RW(aicl);
 
 
 
-/* probe 时一次性下发"老化电池安全策略"（学原厂的集中配置） */
+/* probe 时下发充电安全策略 */
 static void crux_apply_policy(struct crux_smb5 *chg)
 {
 	u32 fcc = 0, fv = 0, icl = 0;
 	unsigned int v;
 
-	/* 1) 快充电流：老化电池先给保守档 */
-	if (crux_param_write(chg, &crux_fcc, CRUX_FCC_SAFE_UA))
+	/* 1) 快充电流：正常温区按正常档，温度异常由软件 JEITA 降档 */
+	if (crux_param_write(chg, &crux_fcc, CRUX_FCC_NORMAL_UA))
 		dev_warn(chg->dev, "set fcc failed\n");
 
-	/* 2) 满充电压：4.35V（原 XBL 默认 4.40V 对 1153 次循环的电池偏高） */
+	/* 2) 初始安全 FV；正常 FV 由策略层通过 VOLTAGE_MAX 设置，软件 JEITA 热降档 */
 	if (crux_param_write(chg, &crux_fv, CRUX_FV_SAFE_UV))
 		dev_warn(chg->dev, "set fv failed\n");
 
-	/* 3) 硬 JEITA：默认关闭（阈值未正确配置时会使能后直接停充）
-	 *    温度保护由软件 JEITA 承担。
-	 */
+		/* 3) 硬 JEITA 关闭；温度保护由软件 JEITA 承担 */
 	if (regmap_write(chg->regmap, JEITA_EN_CFG, CRUX_JEITA_EN))
 		dev_warn(chg->dev, "set jeita_en failed\n");
 
@@ -1128,7 +1126,7 @@ static void crux_apply_policy(struct crux_smb5 *chg)
 	regmap_update_bits(chg->regmap, CHGR_ENG_CHARGING_CFG,
 			   CHGR_ITERM_USE_ANALOG_BIT, CHGR_ITERM_USE_ANALOG_BIT);
 
-	/* 6) boost 阈值抬到 3.6V：VPH_PWR 跌落余量更大（针对 SMPL 硬复位） */
+	/* 6) boost 阈值 3.6V，增加 VPH_PWR 跌落余量 */
 	if (regmap_update_bits(chg->regmap, DCDC_ENG_SDCDC_CFG5_REG,
 			       ENG_SDCDC_BAT_HPWR_MASK, BOOST_THRESH_3P6V))
 		dev_warn(chg->dev, "boost threshold not writable (expect 3.3V default)\n");
@@ -1211,6 +1209,7 @@ static int crux_smb5_probe(struct platform_device *pdev)
 	chg->last_online = crux_input_online(chg) ? 1 : 0;
 	chg->last_status = crux_charger_status(chg);
 	chg->last_jeita_stage = -1;
+	chg->fv_uv = CRUX_FV_SAFE_UV;
 
 	if (!regmap_read(chg->regmap, POWER_PATH_STATUS_REG, &v))
 		dev_info(&pdev->dev,
@@ -1250,8 +1249,6 @@ static void crux_smb5_remove(struct platform_device *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_aicl);
 	device_remove_file(&pdev->dev, &dev_attr_reg);
 
-	if (chg->batt_psy)
-		power_supply_put(chg->batt_psy);
 }
 
 static const struct of_device_id crux_smb5_of_match[] = {

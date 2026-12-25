@@ -216,8 +216,8 @@ static const char *rp_sel_to_name(int rp_sel)
 	return rp_sel_name[rp_sel];
 }
 
-#define misc_to_cc(msic) !!(misc & CC_ORIENTATION) ? "cc1" : "cc2"
-#define misc_to_vconn(msic) !!(misc & CC_ORIENTATION) ? "cc2" : "cc1"
+#define misc_to_cc(misc) (!!(misc & CC_ORIENTATION) ? "cc2" : "cc1")
+#define misc_to_vconn(misc) (!!(misc & CC_ORIENTATION) ? "cc1" : "cc2")
 
 static void qcom_pmic_typec_port_cc_debounce(struct work_struct *work)
 {
